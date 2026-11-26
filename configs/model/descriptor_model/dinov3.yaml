@@ -10,7 +10,6 @@ model:
   weights: ${user.dinov3_repo}/weights/dinov3_vitl16_pretrain_lvd1689m-8aa4cbdd.pth
 
 token_name: x_norm_clstoken
-descriptor_width_size: ${model.descriptor_width_size}
 image_size: 224
 chunk_size: 16
 

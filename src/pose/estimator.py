@@ -58,6 +58,32 @@ def view_direction(R, t):
     return c / np.linalg.norm(t, axis=-1, keepdims=True)
 
 
+def _inplane_rotation(K, crop, k):
+    """
+    3D rotation around the viewing ray through the crop centre that undoes
+    torch.rot90(img, k, dims=(-2, -1)).
+
+    With OpenCV coordinates (+x right, +y down, +z forward), rot90(k=1) rotates the image
+    90 deg CCW visually (x = S - 1 - y', y = x'), so the inverse mapping from the rotated
+    crop back to the unrotated query crop is a +k * pi / 2 rotation about the crop-centre
+    viewing ray (exact Rz(+k * pi / 2) when the crop is centred on the principal point).
+    """
+    k = int(k) % 4
+    if k == 0:
+        return np.eye(3, dtype=np.float64)
+    left, top, side = crop
+    u = left + side / 2.0 - 0.5
+    v = top + side / 2.0 - 0.5
+    axis = np.linalg.solve(np.asarray(K, dtype=np.float64), np.array([u, v, 1.0]))
+    axis = axis / np.linalg.norm(axis)
+    angle = k * (0.5 * np.pi)
+    ax = np.array(
+        [[0.0, -axis[2], axis[1]], [axis[2], 0.0, -axis[0]], [-axis[1], axis[0], 0.0]],
+        dtype=np.float64,
+    )
+    return np.eye(3, dtype=np.float64) + np.sin(angle) * ax + (1.0 - np.cos(angle)) * (ax @ ax)
+
+
 class PoseEstimator:
     def __init__(self, extractor, bank, renderer, cfg, device="cuda"):
         assert cfg.q_rolls in (1, 2, 4), f"q_rolls must be 1, 2 or 4, got {cfg.q_rolls}"
@@ -180,39 +206,56 @@ class PoseEstimator:
         if hyps and hyps[0]["n_inliers"] >= cfg.min_inliers:
             cands = [h for h in hyps if h["n_inliers"] >= cfg.min_inliers][: cfg.n_hyp]
         else:
-            ti = t_star if t_star is not None else int(torch.argmax(M[0]["score_sum"]))  # ks[0] == 0
+            if t_star is not None:
+                ki = int(torch.argmax(scores[:, t_star]))
+                ti = t_star
+            else:
+                flat = int(torch.argmax(scores))
+                ki, ti = divmod(flat, T)
             T_t = _np64(entry["poses"][ti])
             R, t = pose_from_template(
                 T_t[:3, :3], T_t[:3, 3], _np64(entry["K"][ti]), _np64(entry["crops"][ti]), K, crop,
             )
+            if ks[ki] != 0:
+                R_inp = _inplane_rotation(K, crop, ks[ki])
+                R = R_inp @ R
+                t = R_inp @ t
             cands = [{
-                "R": R, "t": t, "template": ti, "roll": 0,
-                "n_matches": int(M[0]["count"][ti]), "n_inliers": 0,
-                "sim": float(M[0]["score_sum"][ti]), "fallback": True,
+                "R": R, "t": t, "template": ti, "roll": ks[ki],
+                "n_matches": int(M[ki]["count"][ti]), "n_inliers": 0,
+                "sim": float(M[ki]["score_sum"][ti]), "fallback": True,
             }]
 
         # render-and-compare: keep the candidate with the best featuremetric score
         hyp_rank, chosen = 0, cands[0]
         R, t, refine_steps, fm_score = chosen["R"], chosen["t"], 0, None
+        n_inliers = int(chosen["n_inliers"])
+        fallback = bool(chosen["fallback"])
         if cfg.refine_iters > 0 or cfg.n_hyp > 1:
             best_fm = float("-inf")
             for rank, cand in enumerate(cands):
                 with self._timed("refine"):
-                    R_r, t_r, steps, fm = self._refine(
+                    R_r, t_r, steps, fm, ref_inliers = self._refine(
                         obj_id, feats_k[0], q_valid[0], q_xy[0], K_c, cand["R"], cand["t"]
                     )
                 if fm is not None and fm > best_fm:
                     best_fm = fm
                     hyp_rank, chosen = rank, cand
                     R, t, refine_steps, fm_score = R_r, t_r, steps, fm
+                    if steps > 0 and ref_inliers is not None:
+                        n_inliers = int(ref_inliers)
+                        fallback = False
+                    else:
+                        n_inliers = int(cand["n_inliers"])
+                        fallback = bool(cand["fallback"])
         return {
             "R": np.asarray(R, dtype=np.float64),
             "t": np.asarray(t, dtype=np.float64),
             "obj_id": obj_id,
             "template": int(chosen["template"]),
             "n_matches": int(chosen["n_matches"]),
-            "n_inliers": int(chosen["n_inliers"]),
-            "fallback": chosen["fallback"],
+            "n_inliers": n_inliers,
+            "fallback": fallback,
             "sim": float(chosen["sim"]),
             "refine_steps": refine_steps,
             "fm_score": fm_score,
@@ -225,19 +268,22 @@ class PoseEstimator:
         Render-and-match refinement in the query-crop camera. Every step renders the current
         pose, scores it by the featuremetric agreement with the query at identical patch
         positions, and updates the pose by PnP on query/render mutual matches. The best
-        scoring rendered pose is returned with the number of PnP updates it results from.
+        scoring rendered pose is returned with the number of PnP updates it results from
+        and the inlier count of the last accepted PnP update (or None if steps == 0).
         `q_pts`: (N, 2) 2D points of the query patches (patch centres or mask centroids) used by PnP;
         the radius gate uses the plain patch centres.
         """
         cfg, S, dev = self.cfg, self.cfg.crop_size, self.device
+        min_render_px = max(64, round(1024 * (S / 448.0) ** 2))
         centers = patch_centers(S, dev)
         cur = (R, t)
-        best = None  # (pose, fm, number of PnP updates the pose results from)
+        cur_inliers = None
+        best = None  # (pose, fm, number of PnP updates, n_inliers of that update)
         for it in range(cfg.refine_iters + 1):
             rgb, depth = self.renderer.render(obj_id, _pose_matrix(*cur), K_c, (S, S))
             depth_t = torch.from_numpy(depth).to(dev)
             r_mask = depth_t > 0
-            if int(r_mask.sum()) < 1024:
+            if int(r_mask.sum()) < min_render_px:
                 break
             Fr = self.extractor.extract(
                 (normalize_rgb(torch.from_numpy(rgb).to(dev)) * r_mask)[None]
@@ -249,7 +295,7 @@ class PoseEstimator:
             union = q_valid | r_valid
             fm = float((Fq * Fr).sum(-1)[both].sum() / union.sum().clamp(min=1))
             if best is None or fm > best[1]:
-                best = (cur, fm, it)  # the pose scored at loop index `it` results from `it` updates
+                best = (cur, fm, it, cur_inliers)  # the pose scored at loop index `it` results from `it` updates
             else:
                 break  # score dropped: keep the previous best
             if it == cfg.refine_iters:
@@ -267,6 +313,7 @@ class PoseEstimator:
             if not res["ok"] or len(res["inliers"]) < cfg.min_inliers:
                 break
             cur = (res["R"], res["t"])
+            cur_inliers = len(res["inliers"])
         if best is None:
-            return R, t, 0, None
-        return best[0][0], best[0][1], best[2], best[1]
+            return R, t, 0, None, None
+        return best[0][0], best[0][1], best[2], best[1], best[3]

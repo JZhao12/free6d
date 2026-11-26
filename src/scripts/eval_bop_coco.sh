@@ -39,22 +39,34 @@ export BOP_PATH="$DATASETS_PATH"
 SPLIT_DIR="$DATASETS_PATH/$DATASET_NAME/$SPLIT${SPLIT_TYPE:+_$SPLIT_TYPE}"
 
 # 1. ground truth in COCO format (scene_gt_coco.json per scene), computed once
-if ! ls "$SPLIT_DIR"/*/scene_gt_coco.json >/dev/null 2>&1; then
+NEED_GT_COCO=0
+N_SCENE_DIRS=0
+while IFS= read -r -d '' scene_dir; do
+  N_SCENE_DIRS=$((N_SCENE_DIRS + 1))
+  if [[ ! -f "$scene_dir/scene_gt_coco.json" ]]; then
+    NEED_GT_COCO=1
+  fi
+done < <(find "$SPLIT_DIR" -mindepth 1 -maxdepth 1 -type d -print0)
+if [[ $N_SCENE_DIRS -eq 0 || $NEED_GT_COCO -eq 1 ]]; then
   echo "== computing scene_gt_coco.json for $DATASET_NAME ($SPLIT_DIR)"
-  $PYTHON "$BOP_TOOLKIT_DIR/scripts/calc_gt_coco.py" \
+  SPLIT_TYPE_ARGS=()
+  if [[ -n "$SPLIT_TYPE" ]]; then SPLIT_TYPE_ARGS=(--dataset_split_type "$SPLIT_TYPE"); fi
+  "$PYTHON" "$BOP_TOOLKIT_DIR/scripts/calc_gt_coco.py" \
     --dataset "$DATASET_NAME" --dataset_split "$SPLIT" \
-    ${SPLIT_TYPE:+--dataset_split_type "$SPLIT_TYPE"} \
+    "${SPLIT_TYPE_ARGS[@]}" \
     --datasets_path "$DATASETS_PATH"
 fi
 
 # 2. copy predictions under the file name expected by bop_toolkit
 RESULT_NAME="${METHOD}_${DATASET_NAME}-${SPLIT}${SPLIT_TYPE:+-$SPLIT_TYPE}.json"
-cp "$RESULT_JSON" "$EVAL_DIR/$RESULT_NAME"
+if ! [[ "$RESULT_JSON" -ef "$EVAL_DIR/$RESULT_NAME" ]]; then
+  cp "$RESULT_JSON" "$EVAL_DIR/$RESULT_NAME"
+fi
 echo "== evaluating $EVAL_DIR/$RESULT_NAME"
 
 # 3. segmentation AP (BOP 2D segmentation task) and amodal bbox AP (2D detection task)
 for ANN_TYPE in segm bbox; do
-  $PYTHON "$BOP_TOOLKIT_DIR/scripts/eval_bop22_coco.py" \
+  "$PYTHON" "$BOP_TOOLKIT_DIR/scripts/eval_bop22_coco.py" \
     --result_filenames "$RESULT_NAME" \
     --results_path "$EVAL_DIR" \
     --eval_path "$EVAL_DIR" \

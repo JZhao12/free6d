@@ -4,9 +4,9 @@ from typing import Any, Dict, List, Optional
 
 import cv2
 import numpy as np
+import sam2
 import torch
 import torch.nn.functional as F
-import sam2
 from hydra.utils import instantiate
 from omegaconf import OmegaConf
 from sam2.automatic_mask_generator import SAM2AutomaticMaskGenerator
@@ -86,7 +86,9 @@ def load_sam2(
 
     model = instantiate(cfg.model, _recursive_=True)
 
-    state_dict = torch.load(checkpoint_path, map_location="cpu", weights_only=True)["model"]
+    state_dict = torch.load(checkpoint_path, map_location="cpu", weights_only=True)[
+        "model"
+    ]
     missing_keys, unexpected_keys = model.load_state_dict(state_dict)
     if missing_keys or unexpected_keys:
         raise RuntimeError(
@@ -104,7 +106,7 @@ class CustomSam2AutomaticMaskGenerator(SAM2AutomaticMaskGenerator):
     """
     Wrapper returning the proposal format of the detector:
       input : RGB uint8 HWC
-      output: {"masks": torch.BoolTensor[N,H,W], "boxes": torch.FloatTensor[N,4] (xyxy)}
+      output: {"masks": torch.BoolTensor[N,H,W], "boxes": torch.FloatTensor[N,4] (half-open xyxy)}
     """
 
     def __init__(
@@ -159,53 +161,66 @@ class CustomSam2AutomaticMaskGenerator(SAM2AutomaticMaskGenerator):
         resized = cv2.resize(image, (new_w, new_h))  # (width, height)
         return resized
 
-    def postprocess_resize(self, detections: Dict[str, torch.Tensor], orig_size) -> Dict[str, torch.Tensor]:
+    def postprocess_resize(
+        self, detections: Dict[str, torch.Tensor], orig_size
+    ) -> Dict[str, torch.Tensor]:
         orig_h, orig_w = orig_size
+        cur_h, cur_w = detections["masks"].shape[-2:]
         masks = detections["masks"].unsqueeze(1).float()  # [N,1,h,w]
-        masks = F.interpolate(masks, size=(orig_h, orig_w), mode="bilinear", align_corners=False)[:, 0]
+        masks = F.interpolate(
+            masks, size=(orig_h, orig_w), mode="bilinear", align_corners=False
+        )[:, 0]
         detections["masks"] = masks > 0.5
 
-        scale = orig_w / float(self.segmentor_width_size)
-        boxes = detections["boxes"].float() * scale
-        boxes[:, [0, 2]] = torch.clamp(boxes[:, [0, 2]], 0, orig_w - 1)
-        boxes[:, [1, 3]] = torch.clamp(boxes[:, [1, 3]], 0, orig_h - 1)
+        scale_x = orig_w / float(cur_w)
+        scale_y = orig_h / float(cur_h)
+        boxes = detections["boxes"].float().clone()
+        boxes[:, [0, 2]] = torch.clamp(boxes[:, [0, 2]] * scale_x, 0, orig_w)
+        boxes[:, [1, 3]] = torch.clamp(boxes[:, [1, 3]] * scale_y, 0, orig_h)
         detections["boxes"] = boxes
         return detections
 
     @torch.no_grad()
     def generate_masks(self, image: np.ndarray) -> Dict[str, torch.Tensor]:
         # image: RGB uint8 HWC
+        orig_h, orig_w = image.shape[:2]
         if self.segmentor_width_size is not None:
-            orig_size = image.shape[:2]
             image = self.preprocess_resize(image)
 
         anns: List[Dict[str, Any]] = super().generate(image)
 
         if len(anns) == 0:
-            h, w = image.shape[:2]
             device = next(self.predictor.model.parameters()).device
-            out = {
-                "masks": torch.zeros((0, h, w), dtype=torch.bool, device=device),
+            return {
+                "masks": torch.zeros(
+                    (0, orig_h, orig_w), dtype=torch.bool, device=device
+                ),
                 "boxes": torch.zeros((0, 4), dtype=torch.float32, device=device),
             }
-            if self.segmentor_width_size is not None:
-                out = self.postprocess_resize(out, orig_size)
-            return out
 
         # Convert to the proposal format of the detector
         device = next(self.predictor.model.parameters()).device
-        masks = [torch.from_numpy(a["segmentation"]).to(device=device) for a in anns]  # HW np -> torch
+        masks = [
+            torch.from_numpy(a["segmentation"]).to(device=device) for a in anns
+        ]  # HW np -> torch
         masks = torch.stack(masks, dim=0).bool()  # [N,H,W]
 
-        # SAM2 bbox is XYWH
-        boxes_xywh = torch.tensor([a["bbox"] for a in anns], dtype=torch.float32, device=device)
+        # SAM2's batched_mask_to_box + box_xyxy_to_xywh produces inclusive [x1, y1, x2, y2]
+        # with w = x2 - x1, h = y2 - y1; add +1 to upper bounds for half-open [x1, y1, x2+1, y2+1]
+        # matching PIL.Image.getbbox() and Python slicing.
+        boxes_xywh = torch.tensor(
+            [a["bbox"] for a in anns], dtype=torch.float32, device=device
+        )
         boxes_xyxy = boxes_xywh.clone()
-        boxes_xyxy[:, 2] = boxes_xywh[:, 0] + boxes_xywh[:, 2]
-        boxes_xyxy[:, 3] = boxes_xywh[:, 1] + boxes_xywh[:, 3]
+        boxes_xyxy[:, 2] = boxes_xywh[:, 0] + boxes_xywh[:, 2] + 1.0
+        boxes_xyxy[:, 3] = boxes_xywh[:, 1] + boxes_xywh[:, 3] + 1.0
+        cur_h, cur_w = masks.shape[-2:]
+        boxes_xyxy[:, [0, 2]] = torch.clamp(boxes_xyxy[:, [0, 2]], 0, cur_w)
+        boxes_xyxy[:, [1, 3]] = torch.clamp(boxes_xyxy[:, [1, 3]], 0, cur_h)
 
         out = {"masks": masks, "boxes": boxes_xyxy}
 
         if self.segmentor_width_size is not None:
-            out = self.postprocess_resize(out, orig_size)
+            out = self.postprocess_resize(out, (orig_h, orig_w))
 
         return out

@@ -15,6 +15,8 @@ from hydra.utils import instantiate
 from omegaconf import DictConfig, OmegaConf
 from torch.utils.data import DataLoader
 
+from src.utils.bop_meta import default_prediction_filename, split_name
+
 
 @hydra.main(version_base=None, config_path="configs", config_name="run_inference")
 def run_inference(cfg: DictConfig):
@@ -36,10 +38,7 @@ def run_inference(cfg: DictConfig):
 
     # query images
     query_dataloader_config.dataset_name = dataset_name
-    if dataset_name in ["hb", "tless"]:
-        query_dataloader_config.split = "test_primesense"
-    else:
-        query_dataloader_config.split = "test"
+    query_dataloader_config.split = split_name(dataset_name)
     query_dataloader_config.root_dir = osp.join(
         query_dataloader_config.root_dir, dataset_name
     )
@@ -78,7 +77,14 @@ def run_inference(cfg: DictConfig):
     segmentation_name = cfg.model.segmentor_model._target_.split(".")[-1]
     agg_function = cfg.model.matching_config.aggregation_function
     level_template = cfg.model.onboarding_config.level_templates
-    model.name_prediction_file = f"{segmentation_name}_template_{rendering_type}{level_template}_agg{agg_function}_{dataset_name}"
+    pred_filename = default_prediction_filename(
+        dataset_name,
+        rendering=rendering_type,
+        level=level_template,
+        agg=agg_function,
+        seg_name=segmentation_name,
+    )
+    model.name_prediction_file = pred_filename.removesuffix(".json")
     logging.info(f"Loading dataloader for {dataset_name} done!")
 
     trainer.test(model, dataloaders=query_dataloader)

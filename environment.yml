@@ -1,7 +1,5 @@
 name: free6d
 channels:
-  - pytorch
-  - nvidia
   - conda-forge
   - defaults
 dependencies:

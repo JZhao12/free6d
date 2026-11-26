@@ -15,27 +15,32 @@ from tqdm import tqdm
 from src.dataloader.base_bop import BaseBOP
 from src.poses.utils import load_index_level_in_level2
 from src.utils.bbox_utils import CropResizePad
-from src.utils.inout import load_json, save_json
+from src.utils.inout import load_json
 
 
 def load_rgb_uint8(path):
     """
-    Read a BOP test image as uint8 H x W x 3.
+    Read a BOP image as uint8 H x W x 3.
 
-    PIL's convert("RGB") clips 16-bit images (ITODD's gray/*.tif, mode I;16) to 255
-    instead of rescaling them, so grayscale images are rescaled explicitly and then
-    replicated to three channels.
+    Handles standard 8-bit RGB/RGBA/palette/grayscale images (including ITODD's
+    8-bit grayscale `gray/*.tif`) as well as 16-bit grayscale images (`I;16*` or
+    `uint16`), which PIL's `convert("RGB")` would clip to 255 instead of rescaling
+    from `[0, 65535]` to `[0, 255]`.
     """
-    image = Image.open(path)
-    if image.mode in ("RGB", "RGBA", "P", "L"):
-        return np.array(image.convert("RGB"))
-    array = np.array(image).astype(np.float64)
-    if array.ndim == 2:
-        if array.max() > 255:
+    with Image.open(path) as image:
+        mode = image.mode
+        if mode in ("RGB", "RGBA", "P", "L"):
+            return np.array(image.convert("RGB"))
+        raw = np.array(image)
+        is_16bit = mode.startswith("I;16") or raw.dtype == np.uint16
+    if raw.ndim == 2:
+        array = raw.astype(np.float64)
+        if is_16bit:
             array = array / 65535.0 * 255.0
-        array = np.repeat(np.clip(array, 0, 255)[..., None].astype(np.uint8), 3, axis=-1)
-        return array
-    raise ValueError(f"Unsupported image {path}: mode={image.mode}, shape={array.shape}")
+        return np.repeat(
+            np.clip(array, 0, 255)[..., None].astype(np.uint8), 3, axis=-1
+        )
+    raise ValueError(f"Unsupported image {path}: mode={mode}, shape={raw.shape}")
 
 
 class BOPTemplate(Dataset):
@@ -97,28 +102,35 @@ class BOPTemplate(Dataset):
         templates, masks, boxes = [], [], []
         obj_dir = osp.join(self.template_dir, f"obj_{self.obj_ids[idx]:06d}")
         for id_template in self.index_templates:
-            image = Image.open(osp.join(obj_dir, f"{id_template:06d}.png"))
-            bbox = image.getbbox()  # None if the rendering is fully transparent
-            if bbox is None:
-                logging.warning(f"Empty template {obj_dir}/{id_template:06d}.png")
-                bbox = (0, 0, image.size[0], image.size[1])
-            boxes.append(bbox)
+            with Image.open(osp.join(obj_dir, f"{id_template:06d}.png")) as image:
+                bbox = image.getbbox()  # None if the rendering is fully transparent
+                if bbox is None:
+                    logging.warning(f"Empty template {obj_dir}/{id_template:06d}.png")
+                    bbox = (0, 0, image.size[0], image.size[1])
+                boxes.append(bbox)
 
-            mask = image.getchannel("A")
-            mask = torch.from_numpy(np.array(mask) / 255).float()
-            masks.append(mask.unsqueeze(-1))
+                mask = torch.from_numpy(
+                    np.array(image.getchannel("A"), dtype=np.float32) / 255.0
+                ).unsqueeze(-1)
+                masks.append(mask)
 
-            # transparent background -> black background, as for the masked proposals
-            image = torch.from_numpy(np.array(image.convert("RGB")) / 255).float()
-            templates.append(image)
+                # RGB in [0, 1]; background and letterbox padding are zeroed after
+                # ImageNet normalization below so they equal 0.0 in normalized space,
+                # matching CustomDINOv3.process_rgb_proposals.
+                rgb = torch.from_numpy(
+                    np.array(image.convert("RGB"), dtype=np.float32) / 255.0
+                )
+                templates.append(rgb)
 
         templates = torch.stack(templates).permute(0, 3, 1, 2)
         masks = torch.stack(masks).permute(0, 3, 1, 2)
-        boxes = torch.tensor(np.array(boxes))
+        boxes = torch.tensor(np.array(boxes), dtype=torch.long)
         templates_cropped = self.proposal_processor(images=templates, boxes=boxes)
         masks_cropped = self.proposal_processor(images=masks, boxes=boxes)
+        fg_mask = (masks_cropped > 0.5).float()
+        templates_norm = self.rgb_transform(templates_cropped) * fg_mask
         return {
-            "templates": self.rgb_transform(templates_cropped),
+            "templates": templates_norm,
             "template_masks": masks_cropped[:, 0, :, :],
         }
 
@@ -172,7 +184,9 @@ class BaseBOPTest(BaseBOP):
     def load_metaData(self, reset_metaData=True, split="test"):
         start_time = time.time()
         metaData_path = osp.join(self.root_dir, f"{split}_metaData.json")
-        if reset_metaData or not osp.exists(metaData_path):
+        if not reset_metaData and osp.exists(metaData_path):
+            metaData = load_json(metaData_path)
+        else:
             metaData = {"scene_id": [], "frame_id": [], "rgb_path": []}
             for scene_path in tqdm(self.list_scenes, desc="Loading metaData"):
                 scene_id = int(osp.basename(scene_path))
@@ -184,10 +198,9 @@ class BaseBOPTest(BaseBOP):
                 for im_id in im_ids:
                     metaData["scene_id"].append(scene_id)
                     metaData["frame_id"].append(im_id)
-                    metaData["rgb_path"].append(osp.join(image_dir, f"{im_id:06d}{ext}"))
-            save_json(metaData_path, metaData)
-        else:
-            metaData = load_json(metaData_path)
+                    metaData["rgb_path"].append(
+                        osp.join(image_dir, f"{im_id:06d}{ext}")
+                    )
         self.metaData = pd.DataFrame.from_dict(metaData)
         # shuffle to spread the scenes over the run (fixed seed)
         self.metaData = self.metaData.sample(frac=1, random_state=2021).reset_index(

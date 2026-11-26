@@ -16,6 +16,7 @@ cd "$(dirname "$0")/../.."
 PYTHON=${PYTHON:-python}
 DS=${1:?usage: $0 <dataset> [smoke|full]}
 MODE=${2:-full}
+case $MODE in smoke|full) ;; *) echo "ERROR: MODE must be smoke or full, got '$MODE'" >&2; exit 1;; esac
 RENDERING=${RENDERING:-pyrender}
 case $RENDERING in pyrender|pbr) ;; *) echo "ERROR: RENDERING must be pyrender or pbr, got '$RENDERING'" >&2; exit 1;; esac
 ROOT=${ROOT_DIR:-./datasets/bop23_challenge}
@@ -29,23 +30,27 @@ DS_DIR=$ROOT/datasets/$DS
 [[ -f $DS_DIR/test_targets_bop19.json ]] || { echo "ERROR: $DS_DIR/test_targets_bop19.json not found" >&2; exit 1; }
 [[ -d $CAD_DIR ]] || { echo "ERROR: CAD folder $CAD_DIR not found" >&2; exit 1; }
 N_OBJ=$(find "$CAD_DIR" -maxdepth 1 -name 'obj_*.ply' | wc -l)
-N_IMG=$($PYTHON -c "import json;print(len({(t['scene_id'],t['im_id']) for t in json.load(open('$DS_DIR/test_targets_bop19.json'))}))")
+N_IMG=$("$PYTHON" -c "import json,sys;print(len({(t['scene_id'],t['im_id']) for t in json.load(open(sys.argv[1]))}))" "$DS_DIR/test_targets_bop19.json")
 echo "== $DS: $N_OBJ CAD models in $CAD_DIR, $N_IMG target images in $SPLIT, mode=$MODE, templates=$RENDERING"
 
 # 1. templates
 TPL=$ROOT/datasets/templates_pyrender/$DS
 if [[ $RENDERING == pbr ]]; then
   # frames of the BlenderProc4BOP split, picked at inference time by src/dataloader/bop_pbr.py
-  N_SCENES=$(ls -d "$DS_DIR"/train_pbr/*/ 2>/dev/null | wc -l)
+  if [[ -d "$DS_DIR/train_pbr" ]]; then
+    N_SCENES=$(find "$DS_DIR/train_pbr" -mindepth 1 -maxdepth 1 -type d | wc -l)
+  else
+    N_SCENES=0
+  fi
   [[ $N_SCENES -ge 10 ]] || { echo "ERROR: $DS_DIR/train_pbr has $N_SCENES scenes, need 10 (run src/scripts/download_train_pbr.sh $DS)" >&2; exit 1; }
   echo "== PBR templates picked from $DS_DIR/train_pbr ($N_SCENES scenes)"
 else
   # 642 pyrender views per object, rendered once
-  N_DONE=$($PYTHON -c "import glob;print(sum(1 for d in glob.glob('$TPL/obj_*/') if len(glob.glob(d+'*.png'))==642))")
+  N_DONE=$("$PYTHON" -c "import glob,os,sys;print(sum(1 for d in glob.glob(os.path.join(sys.argv[1],'obj_*/')) if len(glob.glob(os.path.join(d,'*.png')))==642))" "$TPL")
   if [[ $N_DONE -ne $N_OBJ ]]; then
     echo "== rendering templates ($N_DONE/$N_OBJ objects complete) -> logs/render_$DS.log"
-    flock -w 7200 "$LOCK" $PYTHON -m src.scripts.render_template_with_pyrender dataset_name=$DS > logs/render_$DS.log 2>&1 \
-      || { echo "ERROR: rendering failed" >&2; tail -5 logs/render_$DS.log >&2; exit 1; }
+    flock -w 7200 "$LOCK" "$PYTHON" -m src.scripts.render_template_with_pyrender "dataset_name=$DS" > "logs/render_$DS.log" 2>&1 \
+      || { echo "ERROR: rendering failed" >&2; tail -5 "logs/render_$DS.log" >&2; exit 1; }
     echo "== rendered $(find "$TPL" -name '*.png' | wc -l) templates"
   else
     echo "== templates already rendered: $TPL ($N_OBJ objects x 642 views)"
@@ -53,20 +58,22 @@ else
 fi
 
 # 2. inference
-if [[ $MODE == smoke ]]; then NAME_EXP=smoke_$DS; EXTRA="machine.trainer.limit_test_batches=5"; METHOD=smoke
-else NAME_EXP=seg_exps; EXTRA=""; METHOD=free6d; fi
+EXTRA_ARGS=()
+if [[ $MODE == smoke ]]; then NAME_EXP=smoke_$DS; EXTRA_ARGS+=("machine.trainer.limit_test_batches=5"); METHOD=smoke
+else NAME_EXP=seg_exps; METHOD=free6d; fi
 # bop_toolkit wants METHOD_DATASET-SPLIT.json with no "_" in METHOD, so pbr results use free6dpbr / smokepbr
 if [[ $RENDERING == pbr ]]; then METHOD=${METHOD}pbr; TAG=${MODE}_pbr; else TAG=$MODE; fi
-EXTRA="$EXTRA model.onboarding_config.rendering_type=$RENDERING"
+EXTRA_ARGS+=("model.onboarding_config.rendering_type=$RENDERING")
 echo "== inference -> $ROOT/results/$NAME_EXP (log: logs/infer_${DS}_$TAG.log)"
-flock -w 7200 "$LOCK" $PYTHON run_inference.py dataset_name=$DS name_exp=$NAME_EXP $EXTRA > logs/infer_${DS}_$TAG.log 2>&1 \
-  || { echo "ERROR: inference failed" >&2; grep -E 'Error|Traceback' -A3 logs/infer_${DS}_$TAG.log | tail -20 >&2; exit 1; }
-PRED=$(ls "$ROOT/results/$NAME_EXP/"*"_template_${RENDERING}"[0-9]"_agg"*"_${DS}.json" | grep -v with_score_distribution)
+flock -w 7200 "$LOCK" "$PYTHON" run_inference.py "dataset_name=$DS" "name_exp=$NAME_EXP" "${EXTRA_ARGS[@]}" > "logs/infer_${DS}_$TAG.log" 2>&1 \
+  || { echo "ERROR: inference failed" >&2; grep -E 'Error|Traceback' -A3 "logs/infer_${DS}_$TAG.log" | tail -20 >&2; exit 1; }
+PRED="$ROOT/results/$NAME_EXP/CustomSam2AutomaticMaskGenerator_template_${RENDERING}0_aggavg_5_${DS}.json"
+[[ -f "$PRED" ]] || { echo "ERROR: expected prediction file $PRED not found" >&2; exit 1; }
 N_NPZ=$(find "$ROOT/results/$NAME_EXP/predictions/$DS/$(basename "$PRED" .json)" -name '*_runtime.npz' | wc -l)
 echo "== $N_NPZ images processed, predictions: $PRED"
 
 # 3. format check (bop_toolkit) + per-image sanity: GT object ids vs predicted ids
-$PYTHON - "$PRED" "$DS_DIR/$SPLIT" "$MODE" <<'EOF'
+"$PYTHON" - "$PRED" "$DS_DIR/$SPLIT" "$MODE" <<'EOF'
 import json, sys, os.path as osp
 from collections import defaultdict
 from bop_toolkit_lib import inout
@@ -74,8 +81,9 @@ pred_path, split_dir, mode = sys.argv[1:4]
 inout.check_coco_results(pred_path, ann_type="segm"); inout.check_coco_results(pred_path, ann_type="bbox")
 d = json.load(open(pred_path)); by = defaultdict(list)
 for x in d: by[(x["scene_id"], x["image_id"])].append(x)
+score_range = f"{min(x['score'] for x in d):.2f}-{max(x['score'] for x in d):.2f}" if d else "n/a"
 print(f"== format OK: {len(d)} detections on {len(by)} images ({len(d)/max(len(by),1):.1f}/image), "
-      f"score {min(x['score'] for x in d):.2f}-{max(x['score'] for x in d):.2f}, category ids {sorted({x['category_id'] for x in d})}")
+      f"score {score_range}, category ids {sorted({x['category_id'] for x in d})}")
 if mode == "smoke":
     for (s, i), P in sorted(by.items()):
         hi = sorted({x["category_id"] for x in P if x["score"] > 0.4})
@@ -89,16 +97,16 @@ EOF
 
 # 4. evaluation (CPU only). ITODD ships no test ground truth (no scene_gt.json): its
 #    predictions can only be scored by uploading $PRED to https://bop.felk.cvut.cz/
-if ! ls "$DS_DIR/$SPLIT"/*/scene_gt.json >/dev/null 2>&1; then
+if [[ -z $(find "$DS_DIR/$SPLIT" -mindepth 2 -maxdepth 2 -name scene_gt.json -print -quit) ]]; then
   echo "== no scene_gt.json in $DS_DIR/$SPLIT: local evaluation impossible, upload $PRED to the BOP website"
   echo "== DONE $DS $MODE ($RENDERING templates, predictions only)"
   exit 0
 fi
 echo "== evaluation (log: logs/eval_${DS}_$TAG.log)"
-DATASET_NAME=$DS PYTHON=$PYTHON ROOT_DIR=$ROOT bash src/scripts/eval_bop_coco.sh "$PRED" $METHOD > logs/eval_${DS}_$TAG.log 2>&1 \
-  || { echo "ERROR: evaluation failed" >&2; tail -20 logs/eval_${DS}_$TAG.log >&2; exit 1; }
+DATASET_NAME="$DS" PYTHON="$PYTHON" ROOT_DIR="$ROOT" bash src/scripts/eval_bop_coco.sh "$PRED" "$METHOD" > "logs/eval_${DS}_$TAG.log" 2>&1 \
+  || { echo "ERROR: evaluation failed" >&2; tail -20 "logs/eval_${DS}_$TAG.log" >&2; exit 1; }
 SCORE_DIR=$ROOT/results/bop_eval/${METHOD}_${DS}-test${SPLIT_SUFFIX}
-$PYTHON - "$SCORE_DIR" "$MODE" <<'EOF'
+"$PYTHON" - "$SCORE_DIR" "$MODE" <<'EOF'
 import json, sys
 score_dir, mode = sys.argv[1:3]
 note = "  (smoke: 5 images, numbers are not meaningful)" if mode == "smoke" else ""

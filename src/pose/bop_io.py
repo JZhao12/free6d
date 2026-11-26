@@ -8,18 +8,9 @@ import numpy as np
 from bop_toolkit_lib import inout, misc, pose_error
 from src.dataloader.base_bop import BaseBOP
 from src.model.utils import rle_to_mask
+from src.utils.bop_meta import cad_dir, split_name
 
 TARGETS_FILE = "test_targets_bop19.json"
-
-
-def split_name(dataset_name):
-    """Test split folder of a dataset (T-LESS and HB are evaluated on the PrimeSense images)."""
-    return "test_primesense" if dataset_name in ("tless", "hb") else "test"
-
-
-def cad_dir(dataset_dir, dataset_name):
-    """Folder with the CAD models (T-LESS uses the CAD ones, not the reconstructed ones)."""
-    return osp.join(dataset_dir, "models_cad" if dataset_name == "tless" else "models")
 
 
 def _load_json(path):

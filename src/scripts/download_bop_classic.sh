@@ -65,6 +65,14 @@ for ds in "${DATASETS[@]}"; do
     extract "$ds" "$f"
   done
   echo "  [layout] $(ls "$dst" | tr '\n' ' ')"
-  echo "  [scenes] $(ls -d "$dst/$split"/*/ 2>/dev/null | wc -l) in $split, CAD files: $(ls "$dst/$(cad_dir_of "$ds")"/obj_*.ply 2>/dev/null | wc -l)"
+  n_scenes=0
+  if [[ -d "$dst/$split" ]]; then
+    n_scenes=$(find "$dst/$split" -mindepth 1 -maxdepth 1 -type d | wc -l)
+  fi
+  n_cad=0
+  if [[ -d "$dst/$(cad_dir_of "$ds")" ]]; then
+    n_cad=$(find "$dst/$(cad_dir_of "$ds")" -maxdepth 1 -name 'obj_*.ply' | wc -l)
+  fi
+  echo "  [scenes] $n_scenes in $split, CAD files: $n_cad"
 done
 echo "== done: $(du -sh "$ROOT" | cut -f1) in $ROOT"

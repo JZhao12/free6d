@@ -5,6 +5,8 @@ from pathlib import Path
 
 from torch.utils.data import Dataset
 
+IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".tif", ".tiff"}
+
 
 class BaseBOP(Dataset):
     def __init__(self, root_dir, split, dataset_name=None, **kwargs):
@@ -54,7 +56,13 @@ class BaseBOP(Dataset):
                 break
         else:
             raise FileNotFoundError(f"No rgb/ or gray/ folder found in {scene_path}")
-        extensions = sorted({p.suffix for p in image_dir.iterdir() if p.is_file()})
+        extensions = sorted(
+            {
+                p.suffix
+                for p in image_dir.iterdir()
+                if p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS
+            }
+        )
         if len(extensions) == 0:
             raise FileNotFoundError(f"No image found in {image_dir}")
         if len(extensions) > 1:

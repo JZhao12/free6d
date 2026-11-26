@@ -40,11 +40,12 @@ from src.pose.features import DenseDINOv3
 from src.pose.geometry import mask_to_box
 from src.pose.render import ObjectRenderer
 from src.pose.templates import BANK_VERSION, TemplateBank
+from src.utils.bop_meta import default_prediction_filename, split_dashed
 
 TIMER_STAGES = ("prep", "extract", "match", "pnp", "refine")
 
 
-def parse_args():
+def parse_args(argv=None):
     cfg = PoseConfig()
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--dataset", required=True, help="BOP dataset name, e.g. ycbv")
@@ -92,7 +93,7 @@ def parse_args():
     p.add_argument("--reset_cache", action="store_true", help="rebuild the template bank cache (only with --cache)")
     p.add_argument("--no_eval", action="store_true", help="skip the quick local MSSD / MSPD evaluation")
     p.add_argument("--device", default="cuda")
-    args = p.parse_args()
+    args = p.parse_args(argv)
     if args.dinov3_weights is None:
         args.dinov3_weights = osp.join(args.dinov3_repo, "weights", "dinov3_vitl16_pretrain_lvd1689m-8aa4cbdd.pth")
     if re.fullmatch(r"[A-Za-z0-9]+", args.method) is None:
@@ -101,6 +102,35 @@ def parse_args():
         p.error(f"--tag '{args.tag}' must match [A-Za-z0-9]* (bop_toolkit splits the file name on '.' and '_')")
     if args.tag == "" and (args.oracle or args.image_stride > 1 or args.max_images > 0):
         p.error("subset / diagnostic runs need --tag so that they do not overwrite the full result")
+    if args.n_hyp < 1:
+        p.error("--n_hyp must be >= 1")
+    if args.topk < 1:
+        p.error("--topk must be >= 1")
+    if args.crop_pad <= 0:
+        p.error("--crop_pad must be > 0")
+    if args.pnp_thr <= 0:
+        p.error("--pnp_thr must be > 0")
+    if args.pnp_iters < 1:
+        p.error("--pnp_iters must be >= 1")
+    if args.min_inliers < 4:
+        p.error("--min_inliers must be >= 4")
+    if args.crop_size < 16 or args.crop_size % 16 != 0:
+        p.error("--crop_size must be a positive multiple of 16")
+    if args.refine_iters < 0:
+        p.error("--refine_iters must be >= 0")
+    if args.image_stride < 1:
+        p.error("--image_stride must be >= 1")
+    if args.max_images < 0:
+        p.error("--max_images must be >= 0")
+    raw_layers = [x.strip() for x in str(args.layers).split(",") if x.strip()]
+    if not raw_layers:
+        p.error("--layers must be a non-empty comma-separated list of non-negative integers")
+    try:
+        parsed_layers = tuple(int(x) for x in raw_layers)
+    except ValueError:
+        p.error(f"--layers '{args.layers}' must contain only non-negative integers")
+    if any(layer < 0 for layer in parsed_layers):
+        p.error(f"--layers '{args.layers}' must contain only non-negative integers")
     return args
 
 
@@ -177,11 +207,10 @@ def main():
     dataset_dir = osp.join(args.root, "datasets", dataset)
     template_dir = osp.join(args.root, "datasets", "templates_pyrender", dataset)
     detections_path = args.detections or osp.join(
-        args.root, "results", "seg_exps",
-        f"CustomSam2AutomaticMaskGenerator_template_pyrender0_aggavg_5_{dataset}.json",
+        args.root, "results", "seg_exps", default_prediction_filename(dataset),
     )
     out_dir = args.out_dir or osp.join(args.root, "results", "pose_exps")
-    stem = f"{args.method}{args.tag}_{dataset}-{split.replace('_', '-')}"
+    stem = f"{args.method}{args.tag}_{dataset}-{split_dashed(dataset)}"
     csv_path = osp.join(out_dir, f"{stem}.csv")
     stats_path = osp.join(out_dir, f"{stem}_stats.json")
     on_cuda = args.device.startswith("cuda")
@@ -200,9 +229,10 @@ def main():
     try:
         cache_dir = None
         if args.cache:
+            weights_id = osp.splitext(osp.basename(args.dinov3_weights))[0]
             cache_dir = osp.join(
                 template_dir, "pose_bank",
-                f"{extractor.name}_{args.pose_set}_S{args.crop_size}_pad{args.crop_pad}_v{BANK_VERSION}",
+                f"{extractor.name}_{weights_id}_{args.pose_set}_S{args.crop_size}_pad{args.crop_pad}_v{BANK_VERSION}",
             )
         bank = TemplateBank(
             dataset, cad, template_dir, models_info, args.pose_set, extractor, renderer,
@@ -226,6 +256,10 @@ def main():
         if args.max_images > 0:
             images = images[: args.max_images]
         logging.info(f"{len(images)} images to process")
+        if args.oracle and images and reader.gt(*images[0]) is None:
+            raise RuntimeError(
+                f"--oracle requires ground truth, but '{dataset}' ({split}) has no scene_gt.json"
+            )
 
         # onboarding: template banks of all objects of the selected images, excluded from the pose times
         obj_ids = sorted({obj_id for im in images for obj_id in targets[im]})
@@ -258,11 +292,22 @@ def main():
 
         rows, records = [], []
         n_targets = n_instances = n_fallbacks = 0  # targets: (image, object) pairs, instances: sum of inst_count
+        known_det_times = [
+            float(ds[0]["time"])
+            for ds in detections.values()
+            if ds and "time" in ds[0] and float(ds[0]["time"]) > 0.0
+        ]
+        fallback_det_time = mean_or_none(known_det_times) or 0.0
         pose_times, total_times = [], []
         for n, (scene_id, im_id) in enumerate(images, 1):
             image = load_rgb_uint8(reader.image_path(scene_id, im_id))
             K = reader.K(scene_id, im_id)
             gts = reader.gt(scene_id, im_id)
+            if args.oracle and gts is None:
+                raise RuntimeError(
+                    f"--oracle requires ground truth, but scene {scene_id:06d} of '{dataset}' "
+                    f"has no scene_gt.json"
+                )
             targets_img = targets[(scene_id, im_id)]
             dets_img = detections.get((scene_id, im_id), [])
             dets = []
@@ -287,7 +332,10 @@ def main():
             if on_cuda:
                 torch.cuda.synchronize()
             pose_time = time.perf_counter() - t0
-            det_time = float(dets_img[0].get("time", 0.0)) if dets_img else 0.0
+            if dets_img and "time" in dets_img[0]:
+                det_time = float(dets_img[0]["time"])
+            else:
+                det_time = fallback_det_time
             pose_times.append(pose_time)
             total_times.append(det_time + pose_time)
 

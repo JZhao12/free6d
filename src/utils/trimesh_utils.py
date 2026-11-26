@@ -24,13 +24,17 @@ def get_obj_diameter(mesh_path):
 
 
 def as_mesh(scene_or_mesh):
+    """Convert a trimesh.Scene into a single trimesh.Trimesh while preserving transforms and visuals."""
     if isinstance(scene_or_mesh, trimesh.Scene):
-        result = trimesh.util.concatenate(
-            [
-                trimesh.Trimesh(vertices=m.vertices, faces=m.faces)
-                for m in scene_or_mesh.geometry.values()
-            ]
-        )
+        if len(scene_or_mesh.geometry) == 0:
+            raise ValueError("Cannot convert an empty trimesh.Scene to a mesh")
+        geometries = [
+            g for g in scene_or_mesh.dump()
+            if isinstance(g, trimesh.Trimesh) and len(g.vertices) > 0
+        ]
+        if not geometries:
+            raise ValueError("trimesh.Scene contains no non-empty Trimesh geometry")
+        result = geometries[0] if len(geometries) == 1 else trimesh.util.concatenate(geometries)
     else:
         result = scene_or_mesh
     return result
@@ -72,16 +76,3 @@ def AABB_to_OBB(AABB):
 
     corners = AABB.reshape(-1)[corner_index]
     return corners
-
-
-if __name__ == "__main__":
-    mesh_path = (
-        "/media/nguyen/Data/dataset/ShapeNet/ShapeNetCore.v2/"
-        "03001627/1016f4debe988507589aae130c1f06fb/models/model_normalized.obj"
-    )
-    mesh = load_mesh(mesh_path)
-    bbox = get_bbox_from_mesh(mesh)
-    # create a visualization scene with rays, hits, and mesh
-    scene = trimesh.Scene([mesh, trimesh.points.PointCloud(bbox)])
-    # display the scene
-    scene.show()

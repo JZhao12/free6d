@@ -15,13 +15,17 @@ class DenseDINOv3:
         repo_dir="./dinov3_repo",
         model_name="dinov3_vitl16",
         weights="./dinov3_repo/weights/dinov3_vitl16_pretrain_lvd1689m-8aa4cbdd.pth",
-        layers=(23,),
+        layers=(19,),
         device="cuda",
         chunk_size=32,
         amp=True,
     ):
         self.model_name = model_name
         self.layers = tuple(int(layer) for layer in layers)  # 0-based block indices
+        if len(self.layers) < 1:
+            raise ValueError("layers must contain at least one block index")
+        if any(layer < 0 for layer in self.layers):
+            raise ValueError(f"layers must be non-negative block indices, got {self.layers}")
         self.device = torch.device(device)
         self.chunk_size = chunk_size
         self.amp = amp

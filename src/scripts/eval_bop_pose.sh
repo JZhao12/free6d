@@ -22,8 +22,8 @@ RENDERER=${RENDERER:-vispy}
 RESULT_CSV=${1:?usage: DATASET_NAME=ycbv $0 <result.csv>}
 
 RESULT_NAME=$(basename "$RESULT_CSV")
-if [[ "$RESULT_NAME" != *_*-*.csv ]]; then
-  echo "result file name '$RESULT_NAME' must look like METHOD_DATASET-SPLIT[-SPLITTYPE].csv (bop_toolkit parses it)" >&2
+if [[ ! "$RESULT_NAME" =~ ^[^_]+_[^_-]+-[^_]+\.csv$ ]]; then
+  echo "ERROR: result file name '$RESULT_NAME' must match METHOD_DATASET-SPLIT[-SPLITTYPE].csv with a single '_' (bop_toolkit parses it)" >&2
   exit 1
 fi
 
@@ -33,14 +33,29 @@ mkdir -p "$EVAL_DIR"
 # bop_toolkit_lib.config reads the dataset location from this variable
 export BOP_PATH="$DATASETS_PATH"
 # bop_toolkit spawns its sub-scripts with a literal `python`: make it the interpreter of $PYTHON
-PYTHON_BIN_DIR=$(dirname "$(command -v "$PYTHON")")
-export PATH="$PYTHON_BIN_DIR:$PATH"
+PYTHON_BIN=$(command -v "$PYTHON")
+[[ "$PYTHON_BIN" = /* ]] || PYTHON_BIN=$(realpath -s "$PYTHON_BIN")
+PYTHON_BIN_DIR=$(dirname "$PYTHON_BIN")
+SHIM_DIR=""
+cleanup() {
+  if [[ -n "$SHIM_DIR" ]]; then rm -rf "$SHIM_DIR"; fi
+}
+trap cleanup EXIT
+if [[ -x "$PYTHON_BIN_DIR/python" && "$PYTHON_BIN_DIR/python" -ef "$PYTHON_BIN" ]]; then
+  export PATH="$PYTHON_BIN_DIR:$PATH"
+else
+  SHIM_DIR=$(mktemp -d)
+  ln -s "$PYTHON_BIN" "$SHIM_DIR/python"
+  export PATH="$SHIM_DIR:$PYTHON_BIN_DIR:$PATH"
+fi
 
 # copy the estimates under the results folder of bop_toolkit
-cp "$RESULT_CSV" "$EVAL_DIR/$RESULT_NAME"
+if ! [[ "$RESULT_CSV" -ef "$EVAL_DIR/$RESULT_NAME" ]]; then
+  cp "$RESULT_CSV" "$EVAL_DIR/$RESULT_NAME"
+fi
 echo "== evaluating $EVAL_DIR/$RESULT_NAME ($DATASET_NAME, renderer=$RENDERER, workers=$NUM_WORKERS)"
 
-$PYTHON "$BOP_TOOLKIT_DIR/scripts/eval_bop19_pose.py" \
+"$PYTHON" "$BOP_TOOLKIT_DIR/scripts/eval_bop19_pose.py" \
   --renderer_type="$RENDERER" \
   --result_filenames="$RESULT_NAME" \
   --results_path="$EVAL_DIR" \

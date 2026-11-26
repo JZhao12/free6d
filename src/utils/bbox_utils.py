@@ -1,271 +1,116 @@
-import logging
-from copy import deepcopy
-from typing import Tuple
-
 import numpy as np
 import torch
 import torch.nn.functional as F
 
 
-class ResizeLongestSide:
-    """
-    Resizes images to the longest side 'target_length', as well as provides
-    methods for resizing coordinates and boxes.
-
-    Vendored from segment-anything's `segment_anything.utils.transforms`, kept local so
-    that the SAM v1 package is not needed (the segmentor is SAM2).
-    """
-
-    def __init__(self, target_length: int) -> None:
-        self.target_length = target_length
-
-    def apply_image(self, image: np.ndarray) -> np.ndarray:
-        """
-        Expects a numpy array with shape HxWxC in uint8 format.
-        """
-        target_size = self.get_preprocess_shape(
-            image.shape[0], image.shape[1], self.target_length
-        )
-        return np.array(resize(to_pil_image(image), target_size))
-
-    def apply_coords(self, coords: np.ndarray, original_size: Tuple[int, ...]) -> np.ndarray:
-        """
-        Expects a numpy array of length 2 in the final dimension. Requires the
-        original image size in (H, W) format.
-        """
-        old_h, old_w = original_size
-        new_h, new_w = self.get_preprocess_shape(
-            original_size[0], original_size[1], self.target_length
-        )
-        coords = deepcopy(coords).astype(float)
-        coords[..., 0] = coords[..., 0] * (new_w / old_w)
-        coords[..., 1] = coords[..., 1] * (new_h / old_h)
-        return coords
-
-    def apply_boxes(self, boxes: np.ndarray, original_size: Tuple[int, ...]) -> np.ndarray:
-        """
-        Expects a numpy array shape Bx4. Requires the original image size
-        in (H, W) format.
-        """
-        boxes = self.apply_coords(boxes.reshape(-1, 2, 2), original_size)
-        return boxes.reshape(-1, 4)
-
-    def apply_image_torch(self, image: torch.Tensor) -> torch.Tensor:
-        """
-        Expects batched images with shape BxCxHxW and float format. This
-        transformation may not exactly match apply_image. apply_image is
-        the transformation expected by the model.
-        """
-        target_size = self.get_preprocess_shape(
-            image.shape[2], image.shape[3], self.target_length
-        )
-        return F.interpolate(
-            image, target_size, mode="bilinear", align_corners=False, antialias=True
-        )
-
-    def apply_coords_torch(
-        self, coords: torch.Tensor, original_size: Tuple[int, ...]
-    ) -> torch.Tensor:
-        """
-        Expects a torch tensor with length 2 in the last dimension. Requires the
-        original image size in (H, W) format.
-        """
-        old_h, old_w = original_size
-        new_h, new_w = self.get_preprocess_shape(
-            original_size[0], original_size[1], self.target_length
-        )
-        coords = deepcopy(coords).to(torch.float)
-        coords[..., 0] = coords[..., 0] * (new_w / old_w)
-        coords[..., 1] = coords[..., 1] * (new_h / old_h)
-        return coords
-
-    def apply_boxes_torch(
-        self, boxes: torch.Tensor, original_size: Tuple[int, ...]
-    ) -> torch.Tensor:
-        """
-        Expects a torch tensor with shape Bx4. Requires the original image
-        size in (H, W) format.
-        """
-        boxes = self.apply_coords_torch(boxes.reshape(-1, 2, 2), original_size)
-        return boxes.reshape(-1, 4)
-
-    @staticmethod
-    def get_preprocess_shape(oldh: int, oldw: int, long_side_length: int) -> Tuple[int, int]:
-        """
-        Compute the output size given input size and target long side length.
-        """
-        scale = long_side_length * 1.0 / max(oldh, oldw)
-        newh, neww = oldh * scale, oldw * scale
-        neww = int(neww + 0.5)
-        newh = int(newh + 0.5)
-        return (newh, neww)
-
-
-from torchvision.transforms.functional import resize, to_pil_image  # type: ignore
-
-
-class CustomResizeLongestSide(ResizeLongestSide):
-    def __init__(self, target_length: int, dividable_size: int) -> None:
-        ResizeLongestSide.__init__(
-            self,
-            target_length=target_length,
-        )
-        self.dividable_size = dividable_size
-
-    @staticmethod
-    def get_preprocess_shape(
-        oldh: int, oldw: int, long_side_length: int, dividable_size: int
-    ) -> Tuple[int, int]:
-        """
-        Compute the output size given input size and target long side length.
-        """
-        scale = long_side_length * 1.0 / max(oldh, oldw)
-        newh, neww = oldh * scale, oldw * scale
-        (newh, neww) = make_bbox_dividable((newh, neww), dividable_size)
-        neww = int(neww + 0.5)
-        newh = int(newh + 0.5)
-        return (newh, neww)
-
-    def apply_image(self, image: np.ndarray) -> np.ndarray:
-        """
-        Expects a numpy array with shape HxWxC in uint8 format.
-        """
-        target_size = self.get_preprocess_shape(
-            image.shape[0],
-            image.shape[1],
-            self.target_length,
-            dividable_size=self.dividable_size,
-        )
-        return np.array(resize(to_pil_image(image), target_size))
-
-    def apply_coords(self, coords: np.ndarray, original_size: Tuple[int, ...]) -> np.ndarray:
-        """Same as the base class, but resizes to a multiply of `dividable_size`."""
-        old_h, old_w = original_size
-        new_h, new_w = self.get_preprocess_shape(
-            original_size[0],
-            original_size[1],
-            self.target_length,
-            dividable_size=self.dividable_size,
-        )
-        coords = deepcopy(coords).astype(float)
-        coords[..., 0] = coords[..., 0] * (new_w / old_w)
-        coords[..., 1] = coords[..., 1] * (new_h / old_h)
-        return coords
-
-    def apply_boxes(self, boxes: np.ndarray, original_size: Tuple[int, ...]) -> np.ndarray:
-        boxes = self.apply_coords(boxes.reshape(-1, 2, 2), original_size)
-        return boxes.reshape(-1, 4)
-
-    def apply_image_torch(self, image: torch.Tensor) -> torch.Tensor:
-        """
-        Expects batched images with shape BxCxHxW and float format. This
-        transformation may not exactly match apply_image. apply_image is
-        the transformation expected by the model.
-        """
-        # Expects an image in BCHW format. May not exactly match apply_image.
-        target_size = self.get_preprocess_shape(
-            image.shape[2],
-            image.shape[3],
-            self.target_length,
-            dividable_size=self.dividable_size,
-        )
-        return F.interpolate(
-            image, target_size, mode="bilinear", align_corners=False, antialias=True
-        )
-
-    def apply_coords_torch(
-        self, coords: torch.Tensor, original_size: Tuple[int, ...]
-    ) -> torch.Tensor:
-        """
-        Expects a torch tensor with length 2 in the last dimension. Requires the
-        original image size in (H, W) format.
-        """
-        old_h, old_w = original_size
-        new_h, new_w = self.get_preprocess_shape(
-            original_size[0], original_size[1], self.target_length, self.dividable_size
-        )
-        coords = deepcopy(coords).to(torch.float)
-        coords[..., 0] = coords[..., 0] * (new_w / old_w)
-        coords[..., 1] = coords[..., 1] * (new_h / old_h)
-        return coords
-
-    def apply_boxes_torch(
-        self, boxes: torch.Tensor, original_size: Tuple[int, ...]
-    ) -> torch.Tensor:
-        """
-        Expects a torch tensor with shape Bx4. Requires the original image
-        size in (H, W) format.
-        """
-        boxes = self.apply_coords_torch(boxes.reshape(-1, 2, 2), original_size)
-        return boxes.reshape(-1, 4)
-
-
 class CropResizePad:
+    """Crop half-open `[x1, y1, x2, y2]` boxes, aspect-preserving resize, and center-pad."""
+
     def __init__(self, target_size, pad_value=0.0):
         if isinstance(target_size, int):
             target_size = (target_size, target_size)
-        self.target_size = target_size
-        self.target_ratio = self.target_size[1] / self.target_size[0]
-        self.target_h, self.target_w = target_size
+        self.target_size = tuple(target_size)
+        self.target_h, self.target_w = self.target_size
+        self.target_ratio = self.target_w / self.target_h
         self.target_max = max(self.target_h, self.target_w)
         self.pad_value = pad_value
 
-    def __call__(self, images, boxes):
-        # no proposals: return a well-formed empty batch instead of crashing on torch.stack
-        if len(boxes) == 0:
-            return images.new_zeros((0, images.shape[1], self.target_h, self.target_w))
-        box_sizes = boxes[:, 2:] - boxes[:, :2]
-        scale_factor = self.target_max / torch.max(box_sizes, dim=-1)[0]
-        processed_images = []
-        for image, box, scale in zip(images, boxes, scale_factor):
-            # crop and scale
-            image = image[:, box[1] : box[3], box[0] : box[2]]
-            image = F.interpolate(image.unsqueeze(0), scale_factor=scale.item())[0]
-            # pad and resize
-            original_h, original_w = image.shape[1:]
-            original_ratio = original_w / original_h
+    def resize_pad(self, crop: torch.Tensor) -> torch.Tensor:
+        """Resize a `(C, h, w)` crop in a single exact interpolation and pad to `target_size`."""
+        crop_h, crop_w = crop.shape[-2], crop.shape[-1]
+        if crop_h <= 0 or crop_w <= 0:
+            raise ValueError(f"Degenerate crop shape: ({crop_h}, {crop_w})")
 
-            # check if the original and final aspect ratios are the same within a margin
-            if self.target_ratio != original_ratio:
-                padding_top = max((self.target_h - original_h) // 2, 0)
-                padding_bottom = self.target_h - original_h - padding_top
-                padding_left = max((self.target_w - original_w) // 2, 0)
-                padding_right = self.target_w - original_w - padding_left
-                image = F.pad(
-                    image, (padding_left, padding_right, padding_top, padding_bottom), value=self.pad_value
-                )
-            assert image.shape[1] == image.shape[2], logging.info(
-                f"image {image.shape} is not square after padding"
-            )
-            image = F.interpolate(
-                image.unsqueeze(0), scale_factor=self.target_h / image.shape[1]
+        if crop_h * self.target_w >= crop_w * self.target_h:
+            new_h = self.target_h
+            new_w = max(1, min(self.target_w, round(crop_w * self.target_h / crop_h)))
+        else:
+            new_w = self.target_w
+            new_h = max(1, min(self.target_h, round(crop_h * self.target_w / crop_w)))
+
+        if not crop.is_floating_point():
+            crop = crop.float()
+
+        if (crop_h, crop_w) != (new_h, new_w):
+            crop = F.interpolate(
+                crop.unsqueeze(0),
+                size=(new_h, new_w),
+                mode="bilinear",
+                align_corners=False,
             )[0]
-            processed_images.append(image)
-        return torch.stack(processed_images)
+
+        pad_h = self.target_h - new_h
+        pad_w = self.target_w - new_w
+        if pad_h > 0 or pad_w > 0:
+            pad_top = pad_h // 2
+            pad_bottom = pad_h - pad_top
+            pad_left = pad_w // 2
+            pad_right = pad_w - pad_left
+            crop = F.pad(
+                crop,
+                (pad_left, pad_right, pad_top, pad_bottom),
+                value=self.pad_value,
+            )
+        return crop
+
+    def _crop_one(self, image: torch.Tensor, box) -> torch.Tensor:
+        img_h, img_w = image.shape[-2], image.shape[-1]
+        x1 = max(0, min(int(box[0]), img_w))
+        y1 = max(0, min(int(box[1]), img_h))
+        x2 = max(0, min(int(box[2]), img_w))
+        y2 = max(0, min(int(box[3]), img_h))
+        if x2 <= x1 or y2 <= y1:
+            raise ValueError(
+                f"Degenerate bounding box ({box[0]}, {box[1]}, {box[2]}, {box[3]}) "
+                f"for image of shape ({img_h}, {img_w})"
+            )
+        return self.resize_pad(image[:, y1:y2, x1:x2])
+
+    def __call__(self, images: torch.Tensor, boxes) -> torch.Tensor:
+        if images.ndim == 3:
+            if len(boxes) == 0:
+                return images.new_zeros((0, images.shape[0], self.target_h, self.target_w))
+            return torch.stack([self._crop_one(images, box) for box in boxes], dim=0)
+        if images.ndim == 4:
+            if len(boxes) == 0:
+                return images.new_zeros((0, images.shape[1], self.target_h, self.target_w))
+            if len(images) != len(boxes):
+                raise ValueError(
+                    f"Mismatched batch sizes: {len(images)} images vs {len(boxes)} boxes"
+                )
+            return torch.stack(
+                [self._crop_one(image, box) for image, box in zip(images, boxes)],
+                dim=0,
+            )
+        raise ValueError(
+            f"Expected images with shape (C, H, W) or (N, C, H, W), got {tuple(images.shape)}"
+        )
 
 
 def xyxy_to_xywh(bbox):
-    if len(bbox.shape) == 1:
-        """Convert [x1, y1, x2, y2] box format to [x, y, w, h] format."""
-        x1, y1, x2, y2 = bbox
-        return [x1, y1, x2 - x1 + 1, y2 - y1 + 1]
-    elif len(bbox.shape) == 2:
-        x1, y1, x2, y2 = bbox[:, 0], bbox[:, 1], bbox[:, 2], bbox[:, 3]
+    """Convert half-open `[x1, y1, x2, y2]` box(es) to `[x, y, w, h]` (`w = x2 - x1`)."""
+    arr = np.asarray(bbox)
+    if arr.ndim == 1 and arr.shape[0] == 4:
+        x1, y1, x2, y2 = arr
+        return np.array([x1, y1, x2 - x1, y2 - y1], dtype=arr.dtype)
+    elif arr.ndim == 2 and arr.shape[1] == 4:
+        x1, y1, x2, y2 = arr[:, 0], arr[:, 1], arr[:, 2], arr[:, 3]
         return np.stack([x1, y1, x2 - x1, y2 - y1], axis=1)
     else:
-        raise ValueError("bbox must be a numpy array of shape (4,) or (N, 4)")
+        raise ValueError("bbox must be an array of shape (4,) or (N, 4)")
 
 
 def xywh_to_xyxy(bbox):
-    """Convert [x, y, w, h] box format to [x1, y1, x2, y2] format."""
-    if len(bbox.shape) == 1:
-        x, y, w, h = bbox
-        return [x, y, x + w - 1, y + h - 1]
-    elif len(bbox.shape) == 2:
-        x, y, w, h = bbox[:, 0], bbox[:, 1], bbox[:, 2], bbox[:, 3]
+    """Convert `[x, y, w, h]` box(es) to half-open `[x1, y1, x2, y2]` (`x2 = x + w`)."""
+    arr = np.asarray(bbox)
+    if arr.ndim == 1 and arr.shape[0] == 4:
+        x, y, w, h = arr
+        return np.array([x, y, x + w, y + h], dtype=arr.dtype)
+    elif arr.ndim == 2 and arr.shape[1] == 4:
+        x, y, w, h = arr[:, 0], arr[:, 1], arr[:, 2], arr[:, 3]
         return np.stack([x, y, x + w, y + h], axis=1)
     else:
-        raise ValueError("bbox must be a numpy array of shape (4,) or (N, 4)")
+        raise ValueError("bbox must be an array of shape (4,) or (N, 4)")
 
 
 def get_bbox_size(bbox):
@@ -281,30 +126,38 @@ def make_bbox_dividable(bbox_size, dividable_size, ceil=True):
 
 
 def make_bbox_square(old_bbox):
-    size_to_fit = np.max([old_bbox[2] - old_bbox[0], old_bbox[3] - old_bbox[1]])
-    new_bbox = np.array(old_bbox)
-    old_bbox_size = [old_bbox[2] - old_bbox[0], old_bbox[3] - old_bbox[1]]
-    # Add padding into y axis
-    displacement = int((size_to_fit - old_bbox_size[1]) / 2)
-    new_bbox[1] = old_bbox[1] - displacement
-    new_bbox[3] = old_bbox[3] + displacement
-    # Add padding into x axis
-    displacement = int((size_to_fit - old_bbox_size[0]) / 2)
-    new_bbox[0] = old_bbox[0] - displacement
-    new_bbox[2] = old_bbox[2] + displacement
+    new_bbox = np.array(old_bbox, copy=True)
+    w = new_bbox[2] - new_bbox[0]
+    h = new_bbox[3] - new_bbox[1]
+    size_to_fit = max(w, h)
+    is_float = np.issubdtype(new_bbox.dtype, np.floating)
+
+    diff_y = size_to_fit - h
+    pad_top = diff_y / 2 if is_float else diff_y // 2
+    pad_bottom = diff_y - pad_top
+    new_bbox[1] = new_bbox[1] - pad_top
+    new_bbox[3] = new_bbox[3] + pad_bottom
+
+    diff_x = size_to_fit - w
+    pad_left = diff_x / 2 if is_float else diff_x // 2
+    pad_right = diff_x - pad_left
+    new_bbox[0] = new_bbox[0] - pad_left
+    new_bbox[2] = new_bbox[2] + pad_right
     return new_bbox
 
 
 def crop_image(image, bbox, format="xyxy"):
     if format == "xyxy":
-        image_cropped = image[bbox[1] : bbox[3], bbox[0] : bbox[2], :]
+        return image[bbox[1] : bbox[3], bbox[0] : bbox[2], :]
     elif format == "xywh":
-        image_cropped = image[
+        return image[
             bbox[1] : bbox[1] + bbox[3], bbox[0] : bbox[0] + bbox[2], :
         ]
-    return image_cropped
+    else:
+        raise ValueError(
+            f"Unsupported bbox format: {format!r} (expected 'xyxy' or 'xywh')"
+        )
 
 
-def force_binary_mask(mask, threshold=0.):
-    mask = np.where(mask > threshold, 1, 0)
-    return mask
+def force_binary_mask(mask, threshold=0.0):
+    return np.where(mask > threshold, 1, 0)

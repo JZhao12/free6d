@@ -42,10 +42,10 @@ from src.pose.bop_io import (
     load_detections,
     load_models_info,
     load_targets,
-    split_name,
 )
 from src.pose.render import ObjectRenderer
 from src.scripts.summarize_bop_results import PAPER_NAMES, PAPER_ORDER
+from src.utils.bop_meta import default_prediction_filename, split_dashed
 
 PANELS = ("input", "masks", "pose")
 OUT_EXTS = (".jpg", ".jpeg", ".png")
@@ -137,17 +137,27 @@ def selected_detections(dets_img, targets_img):
     return out
 
 
-def load_item(dataset, scene_id, im_id, root=DEFAULT_ROOT, method="free6d", tag="refine", score_thr=0.5):
+def load_item(
+    dataset,
+    scene_id,
+    im_id,
+    root=DEFAULT_ROOT,
+    method="free6d",
+    tag="refine",
+    score_thr=0.5,
+    detections=None,
+):
     """
     One test image with its drawn instances: dict with dataset, scene_id, im_id, image (H, W, 3)
     uint8 RGB, K (3, 3) and instances [{obj_id, score, mask (H, W) bool, R (3, 3), t (3,) mm,
     info (models_info entry of the object)}].
     """
     dataset_dir = osp.join(root, "datasets", dataset)
-    split = split_name(dataset).replace("_", "-")
-    det_path = _require(osp.join(
-        root, "results", "seg_exps", f"CustomSam2AutomaticMaskGenerator_template_pyrender0_aggavg_5_{dataset}.json",
-    ), f"localisation output of {dataset} (run_inference.py)")
+    split = split_dashed(dataset)
+    det_file = detections or osp.join(
+        root, "results", "seg_exps", default_prediction_filename(dataset)
+    )
+    det_path = _require(det_file, f"localisation output of {dataset} (run_inference.py)")
     pose_path = _require(osp.join(root, "results", "pose_exps", f"{method}{tag}_{dataset}-{split}.csv"),
                          f"pose csv of {dataset} (run_pose.py --tag '{tag}')")
     targets_img = _targets(dataset_dir).get((scene_id, im_id))
@@ -251,6 +261,39 @@ def _clay_shade(depth, K):
     return np.where(n_len > 0, shade, 1.0)
 
 
+def _clip_segment(ax, ay, bx, by, xmin, ymin, xmax, ymax):
+    """Liang-Barsky clipping of segment (ax, ay)-(bx, by) to [xmin, xmax] x [ymin, ymax]."""
+    if not (np.isfinite(ax) and np.isfinite(ay) and np.isfinite(bx) and np.isfinite(by)):
+        return None
+    dx, dy = bx - ax, by - ay
+    if not (np.isfinite(dx) and np.isfinite(dy)):
+        return None
+    u0, u1 = 0.0, 1.0
+    for p, q in ((-dx, ax - xmin), (dx, xmax - ax), (-dy, ay - ymin), (dy, ymax - ay)):
+        if p == 0.0:
+            if q < 0.0:
+                return None
+        else:
+            r = q / p
+            if p < 0.0:
+                if r > u1:
+                    return None
+                if r > u0:
+                    u0 = r
+            else:
+                if r < u0:
+                    return None
+                if r < u1:
+                    u1 = r
+    cax = ax if u0 == 0.0 else ax + u0 * dx
+    cay = ay if u0 == 0.0 else ay + u0 * dy
+    cbx = bx if u1 == 1.0 else ax + u1 * dx
+    cby = by if u1 == 1.0 else ay + u1 * dy
+    if not (np.isfinite(cax) and np.isfinite(cay) and np.isfinite(cbx) and np.isfinite(cby)):
+        return None
+    return cax, cay, cbx, cby
+
+
 def _draw_box(out, K, hw, inst):
     """
     The 12 edges of the model's bounding box (models_info, mm) at the pose of `inst`, clipped at
@@ -262,8 +305,13 @@ def _draw_box(out, K, hw, inst):
     size = np.array([info["size_x"], info["size_y"], info["size_z"]], dtype=np.float64)
     corners = (lo + BOX_CORNERS * size) @ R.T + t  # camera frame
     color = tuple(int(c) for c in obj_color(inst["obj_id"]))
-    sx, sy = out.shape[1] / hw[1], out.shape[0] / hw[0]
+    h_out, w_out = out.shape[:2]
+    sx, sy = w_out / hw[1], h_out / hw[0]
+    margin = max(16.0, float(CONTOUR_PX * 4))
+    max_shifted = 1e7  # well within OpenCV int32 range after * 16 (shift = 4)
     for p, q in corners[BOX_EDGES]:
+        if not (np.isfinite(p).all() and np.isfinite(q).all()):
+            continue
         if p[2] < NEAR_MM and q[2] < NEAR_MM:
             continue
         if p[2] < NEAR_MM:
@@ -271,10 +319,22 @@ def _draw_box(out, K, hw, inst):
         elif q[2] < NEAR_MM:
             q = p + (q - p) * (p[2] - NEAR_MM) / (p[2] - q[2])
         a, b = K @ p, K @ q
+        if not (np.isfinite(a).all() and np.isfinite(b).all()) or a[2] <= 0 or b[2] <= 0:
+            continue
+        ax = (a[0] / a[2] + 0.5) * sx - 0.5
+        ay = (a[1] / a[2] + 0.5) * sy - 0.5
+        bx = (b[0] / b[2] + 0.5) * sx - 0.5
+        by = (b[1] / b[2] + 0.5) * sy - 0.5
+        clipped = _clip_segment(ax, ay, bx, by, -margin, -margin, w_out + margin, h_out + margin)
+        if clipped is None:
+            continue
+        cax, cay, cbx, cby = clipped
         # pixel index in the panel, in 1/16 px (shift = 4)
-        a = (round(16 * ((a[0] / a[2] + 0.5) * sx - 0.5)), round(16 * ((a[1] / a[2] + 0.5) * sy - 0.5)))
-        b = (round(16 * ((b[0] / b[2] + 0.5) * sx - 0.5)), round(16 * ((b[1] / b[2] + 0.5) * sy - 0.5)))
-        cv2.line(out, a, b, color, CONTOUR_PX, cv2.LINE_AA, 4)
+        pa = (round(16 * cax), round(16 * cay))
+        pb = (round(16 * cbx), round(16 * cby))
+        if max(abs(pa[0]), abs(pa[1]), abs(pb[0]), abs(pb[1])) > max_shifted:
+            continue
+        cv2.line(out, pa, pb, color, CONTOUR_PX, cv2.LINE_AA, 4)
 
 
 def draw_poses(item, renderer, width=None, box=False):
@@ -382,7 +442,7 @@ def save_image(image, path, quality=90):
     Image.fromarray(image).save(path, **kwargs)
 
 
-def parse_args():
+def parse_args(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--items", nargs="+", required=True, help="test images as <dataset>:<scene_id>:<im_id>")
     p.add_argument("--panels", nargs="+", default=list(PANELS), choices=PANELS, help="panels per image, in order")
@@ -399,10 +459,12 @@ def parse_args():
     p.add_argument("--score_thr", type=float, default=0.5, help="minimum score of the drawn pose estimates")
     p.add_argument("--method", default="free6d", help="method name of the pose csv")
     p.add_argument("--tag", default="refine", help="pose csv <method><tag>_<dataset>-<split>.csv ('' = coarse poses)")
+    p.add_argument("--detections", default=None,
+                   help="localisation json (default: <root>/results/seg_exps/<default_prediction_filename>)")
     p.add_argument("--root", default=DEFAULT_ROOT, help="BOP root with datasets/ and results/")
     p.add_argument("--quality", type=int, default=90, help="JPEG quality")
     p.add_argument("--out", required=True, help="output image, .jpg / .jpeg or .png")
-    args = p.parse_args()
+    args = p.parse_args(argv)
     if osp.splitext(args.out)[1].lower() not in OUT_EXTS:
         p.error(f"--out '{args.out}': unsupported extension (use {', '.join(OUT_EXTS)})")
     try:
@@ -424,7 +486,14 @@ def main():
         # message before anything is rendered; errors while drawing raise with their traceback
         try:
             items = {
-                key: load_item(*key, root=args.root, method=args.method, tag=args.tag, score_thr=args.score_thr)
+                key: load_item(
+                    *key,
+                    root=args.root,
+                    method=args.method,
+                    tag=args.tag,
+                    score_thr=args.score_thr,
+                    detections=args.detections,
+                )
                 for key in dict.fromkeys(args.items)
             }
         except (FileNotFoundError, ValueError) as e:

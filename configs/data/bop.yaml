@@ -1,6 +1,4 @@
 root_dir: ${machine.root_dir}/datasets/
-source_url: https://bop.felk.cvut.cz/media/data/bop_datasets/
-unzip_mode: unzip
 
 reference_dataloader:
   _target_: src.dataloader.bop.BOPTemplate
@@ -10,7 +8,6 @@ reference_dataloader:
   # changes both the templates that are loaded and the name of the prediction file
   level_templates: ${model.onboarding_config.level_templates}
   pose_distribution: all
-  num_imgs_per_obj: 100
   processing_config:
     image_size: ${model.descriptor_model.image_size}
   # templates picked from the BlenderProc4BOP frames (model.onboarding_config.rendering_type=pbr,
@@ -29,8 +26,6 @@ query_dataloader:
   root_dir: ${machine.root_dir}/datasets/
   split:
   reset_metaData: True
-  processing_config:
-    image_size: ${model.descriptor_model.image_size}
 
 datasets:
   lm:

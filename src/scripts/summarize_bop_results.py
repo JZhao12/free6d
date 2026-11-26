@@ -14,7 +14,9 @@ import argparse
 import json
 import os.path as osp
 
-PAPER_ORDER = ["lmo", "tless", "tudl", "icbin", "itodd", "hb", "ycbv"]
+from src.utils.bop_meta import BOP23_DATASETS, default_prediction_filename, split_dashed
+
+PAPER_ORDER = list(BOP23_DATASETS)
 PAPER_NAMES = {"lmo": "LM-O", "tless": "T-LESS", "tudl": "TUD-L", "icbin": "IC-BIN",
                "itodd": "ITODD", "hb": "HB", "ycbv": "YCB-V"}
 # Table 1 of the CNOS paper (ICCV-W 2023): segmentation AP, model-based, BOP'19 targets
@@ -29,8 +31,6 @@ OURS = {
     "free6d":    ("Free6D (SAM2 + DINOv3 + Pyrender)", "pyrender", "bop_submission"),
     "free6dpbr": ("Free6D (SAM2 + DINOv3 + BlenderProc)", "pbr", "bop_submission_pbr"),
 }
-SPLIT_SUFFIX = {"tless": "-primesense", "hb": "-primesense"}
-PRED_FILE = "CustomSam2AutomaticMaskGenerator_template_{rendering}0_aggavg_5_{ds}.json"
 
 
 WEBSITE_DIR = osp.join(osp.dirname(osp.abspath(__file__)), "..", "..", "docs", "bop_website_scores")
@@ -38,15 +38,19 @@ WEBSITE_DIR = osp.join(osp.dirname(osp.abspath(__file__)), "..", "..", "docs", "
 
 def load_scores(root, method, ds):
     """Local bop_toolkit scores, else the scores returned by the BOP website (marked with 'web')."""
-    name = f"{method}_{ds}-test{SPLIT_SUFFIX.get(ds, '')}"
+    name = f"{method}_{ds}-{split_dashed(ds)}"
     out = {}
     for t in ["segm", "bbox"]:
         local = osp.join(root, "results", "bop_eval", name, f"scores_bop22_coco_{t}.json")
         web = osp.join(WEBSITE_DIR, f"{name}_scores_bop22_coco_{t}.json")
         if osp.exists(local):
-            out[t] = json.load(open(local)); out[t]["_source"] = "local"
+            with open(local) as f:
+                out[t] = json.load(f)
+            out[t]["_source"] = "local"
         elif osp.exists(web):
-            out[t] = json.load(open(web)); out[t].setdefault("_source", "BOP website")
+            with open(web) as f:
+                out[t] = json.load(f)
+            out[t].setdefault("_source", "BOP website")
     return out
 
 
@@ -114,11 +118,13 @@ def main():
         lines.append("|---|---|---|---|---|---|---|---|---|---|")
         for ds in PAPER_ORDER:
             s = scores[m][ds]
-            pred = osp.join(pred_dir, PRED_FILE.format(rendering=rendering, ds=ds))
+            pred = osp.join(pred_dir, default_prediction_filename(ds, rendering=rendering))
             n_img = n_det = "-"
             if osp.exists(pred):
-                d = json.load(open(pred))
-                n_det = len(d); n_img = len({(x["scene_id"], x["image_id"]) for x in d})
+                with open(pred) as f:
+                    d = json.load(f)
+                n_det = len(d)
+                n_img = len({(x["scene_id"], x["image_id"]) for x in d})
             if "segm" in s:
                 g, b = s["segm"], s.get("bbox", {})
                 src = "local" if g.get("_source", "local") == "local" else "BOP website"

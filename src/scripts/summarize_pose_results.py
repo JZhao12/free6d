@@ -15,6 +15,7 @@ import json
 import os.path as osp
 
 from src.scripts.summarize_bop_results import PAPER_NAMES, PAPER_ORDER, WEBSITE_DIR
+from src.utils.bop_meta import split_dashed
 
 ORDER = PAPER_ORDER
 NAMES = PAPER_NAMES
@@ -31,10 +32,6 @@ SCORE_ROWS = [
     ("AR", "bop19_average_recall", 100.0, 1),
     ("time/img (s)", "bop19_average_time_per_image", 1.0, 2),
 ]
-
-
-def split_dashed(ds):
-    return "test-primesense" if ds in ("tless", "hb") else "test"
 
 
 def load_json(path):

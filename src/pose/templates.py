@@ -31,8 +31,9 @@ from src.pose.geometry import (
     normalize_rgb,
     patch_pool_xyz,
 )
-from src.pose.render import SEG_TEMPLATE_HW, seg_template_K
+from src.pose.render import seg_template_K
 from src.poses.utils import load_index_level_in_level2
+from src.utils.bop_meta import seg_template_hw
 from src.utils.inout import get_root_project
 
 # Min mean IoU between the template alpha and the re-rendered mask. Only guards against grossly
@@ -42,7 +43,7 @@ SEG_DISTANCE_M = 0.4  # camera distance of the segmentation templates
 RENDER_SIZE = 448  # image size of the in-process templates
 VIEW_SETS = ("level0", "cube8", "oct14", "ico12")
 # bump when the way a bank is built changes (part of the cache folder name)
-BANK_VERSION = 4
+BANK_VERSION = 5
 
 
 def parse_pose_set(name):
@@ -170,15 +171,20 @@ class TemplateBank:
             )
             use_cache = False
         if use_cache:
-            bank = torch.load(path, map_location="cpu")
+            bank = torch.load(path, map_location="cpu", weights_only=True)
             source = "cache"
         else:
             bank = self._build(obj_id)
             source = "built"
             if path is not None:
-                tmp_path = path + ".tmp"
-                torch.save(self._to_device(bank, "cpu"), tmp_path)
-                os.replace(tmp_path, path)
+                tmp_path = f"{path}.tmp.{os.getpid()}"
+                try:
+                    torch.save(self._to_device(bank, "cpu"), tmp_path)
+                    os.replace(tmp_path, path)
+                except Exception:
+                    if osp.exists(tmp_path):
+                        os.remove(tmp_path)
+                    raise
         bank = self._to_device(bank, self.device)
         self._banks[obj_id] = bank
         msg = (
@@ -216,7 +222,7 @@ class TemplateBank:
         shared, seg_iou, n_truncated = False, float("nan"), 0
         if self.views in ("seg42", "auto42"):
             samples, poses, Ks, shared, seg_iou, n_truncated = self._seg42_samples(obj_id)
-            width = SEG_TEMPLATE_HW[1] if shared else RENDER_SIZE
+            width = seg_template_hw(self.dataset_name)[1] if shared else RENDER_SIZE
         else:
             samples, poses, Ks = self._rendered_samples(obj_id)
             width = RENDER_SIZE
@@ -234,27 +240,40 @@ class TemplateBank:
     def _seg42_samples(self, obj_id):
         """Samples (rgb, mask, depth_mm) of the 42 segmentation templates, or of own renderings
         of the same viewpoints if the segmentation templates cannot be shared."""
+        indices = load_index_level_in_level2(0, "all")
+        obj_dir = osp.join(self.template_dir, f"obj_{obj_id:06d}")
+        png_paths = [osp.join(obj_dir, f"{int(idx):06d}.png") for idx in indices]
+        missing = [p for p in png_paths if not osp.isfile(p)]
+        if missing:
+            if self.views == "auto42":
+                logging.warning(
+                    f"obj {obj_id}: missing {len(missing)}/{len(png_paths)} segmentation templates "
+                    f"in {obj_dir}; falling back to in-process level0 renderings"
+                )
+                samples, poses, Ks = self._rendered_samples(obj_id, views="level0", rolls=1)
+                return samples, poses, Ks, False, float("nan"), 0
+            raise FileNotFoundError(
+                f"Missing segmentation template {missing[0]} for obj {obj_id} (pose_set='{self.pose_set}')"
+            )
+
         info = self.renderer.mesh_info(obj_id)
         centroid = np.asarray(info["centroid"], dtype=np.float64)
-        indices = load_index_level_in_level2(0, "all")
         rotations = _level0_rotations()
         K = seg_template_K(self.dataset_name)
-        H, W = SEG_TEMPLATE_HW
-        obj_dir = osp.join(self.template_dir, f"obj_{obj_id:06d}")
+        H, W = seg_template_hw(self.dataset_name)
 
         poses = np.tile(np.eye(4), (len(indices), 1, 1))
         rgbs, masks, depths, ious = [], [], [], []
         n_truncated = 0
-        for i, (idx, R) in enumerate(zip(indices, rotations)):
-            # the templates were rendered with X_c[m] = R (0.001 v_mm - centroid_raw) + (0, 0, 0.4)
+        for i, (png_path, R) in enumerate(zip(png_paths, rotations)):
+            # the templates were rendered with X_c[m] = R * 0.001 * (v_mm - centroid_mm) + (0, 0, 0.4)
             poses[i, :3, :3] = R
-            poses[i, :3, 3] = 1000.0 * (R @ (-centroid) + np.array([0.0, 0.0, SEG_DISTANCE_M]))
-            png = np.asarray(
-                Image.open(osp.join(obj_dir, f"{int(idx):06d}.png")).convert("RGBA")
-            )
+            poses[i, :3, 3] = R @ (-centroid) + np.array([0.0, 0.0, 1000.0 * SEG_DISTANCE_M])
+            with Image.open(png_path) as im:
+                png = np.asarray(im.convert("RGBA"))
             if png.shape[:2] != (H, W):
                 raise ValueError(
-                    f"Template {obj_dir}/{int(idx):06d}.png has size {png.shape[:2]}, expected {(H, W)}"
+                    f"Template {png_path} has size {png.shape[:2]}, expected {(H, W)}"
                 )
             _, depth = self.renderer.render(obj_id, poses[i], K, (H, W))
             alpha = png[..., 3] > 0
@@ -338,7 +357,7 @@ class TemplateBank:
             xyz_patch, cover = patch_pool_xyz(xyz_c, m_c & v_c)
             xyz[i] = xyz_patch
             valid[i] = cover >= self.min_cover
-            inputs.append(rgb_c * m_c[None].float())
+            inputs.append((rgb_c * m_c[None].float()).cpu())
             kept.append(i)
 
         feats = torch.zeros(T, N, self.extractor.dim, dtype=torch.float16, device=dev)

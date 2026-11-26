@@ -16,9 +16,10 @@ import numpy as np
 import pyrender
 import trimesh
 
+from src.utils.bop_meta import seg_template_hw
 from src.utils.trimesh_utils import as_mesh
 
-# size of the segmentation templates rendered by src/poses/pyrender.py
+# default size of non-T-LESS segmentation templates (prefer seg_template_hw(dataset_name))
 SEG_TEMPLATE_HW = (480, 640)
 
 
@@ -103,7 +104,7 @@ class ObjectRenderer:
         if obj_id in self._meshes:
             return self._meshes[obj_id]
         path = osp.join(self.cad_dir, f"obj_{obj_id:06d}.ply")
-        mesh = trimesh.load_mesh(path)
+        mesh = as_mesh(trimesh.load_mesh(path))
         centroid = np.asarray(mesh.bounding_box.centroid, dtype=np.float64).copy()
         extents = np.asarray(mesh.extents, dtype=np.float64).copy()
         info = {"centroid": centroid, "extents": extents}
@@ -114,7 +115,8 @@ class ObjectRenderer:
             mesh.visual.vertex_colors = np.ones((len(mesh.vertices), 3)) * 0.4
             py_mesh = pyrender.Mesh.from_trimesh(mesh, smooth=False)
         else:
-            py_mesh = pyrender.Mesh.from_trimesh(as_mesh(mesh))
+            smooth = getattr(mesh.visual, "kind", None) != "face"
+            py_mesh = pyrender.Mesh.from_trimesh(mesh, smooth=smooth)
         self._meshes[obj_id] = (py_mesh, info)
         return self._meshes[obj_id]
 
@@ -198,8 +200,10 @@ class ObjectRenderer:
 
         # spot light at the camera origin, pointing at the object (local -Z = t / |t|)
         dist = float(np.linalg.norm(t_m))
+        camera.znear = min(0.05, max(1e-4, 0.2 * dist))
+        direction = t_m / dist if dist >= 1e-9 else np.array([0.0, 0.0, 1.0])
         light_pose = np.eye(4)
-        light_pose[:3, :3] = _rotation_from_z_to(t_m / dist) @ np.diag([1.0, -1.0, -1.0])
+        light_pose[:3, :3] = _rotation_from_z_to(direction) @ np.diag([1.0, -1.0, -1.0])
         scene.set_pose(self._light_node, light_pose)
         self._light.intensity = 0.6 * (dist / 0.4) ** 2  # keep the brightness of 0.4 m
 

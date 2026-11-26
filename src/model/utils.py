@@ -1,12 +1,13 @@
-import torch
-import numpy as np
-import torchvision
-from torchvision.ops.boxes import batched_nms, box_area
+import copy
 import logging
-from src.utils.inout import save_json, load_json, save_npz
-from src.utils.bbox_utils import xyxy_to_xywh, xywh_to_xyxy, force_binary_mask
-import time
-from PIL import Image
+
+import numpy as np
+import torch
+import torchvision
+from torchvision.ops.boxes import box_area
+
+from src.utils.bbox_utils import force_binary_mask, xywh_to_xyxy, xyxy_to_xywh
+from src.utils.inout import save_npz
 
 lmo_object_ids = np.array(
     [
@@ -101,9 +102,9 @@ class Detections:
     A structure for storing detections.
     """
 
-    def __init__(self, data) -> None:
+    def __init__(self, data, obj_ids=None) -> None:
         if isinstance(data, str):
-            data = self.load_from_file(data)
+            data = self.load_from_file(data, obj_ids=obj_ids)
         for key, value in data.items():
             setattr(self, key, value)
         self.keys = list(data.keys())
@@ -119,23 +120,26 @@ class Detections:
         keep_idxs = torch.logical_and(
             box_areas > config.min_box_size**2, mask_areas > config.min_mask_size
         )
-        # logging.info(f"Removing {len(keep_idxs) - keep_idxs.sum()} detections")
         for key in self.keys:
             setattr(self, key, getattr(self, key)[keep_idxs])
 
     def apply_nms_per_object_id(self, nms_thresh=0.5):
-        keep_idxs = BatchedData(None)
-        all_indexes = torch.arange(len(self.object_ids), device=self.boxes.device)
-        for object_id in torch.unique(self.object_ids):
-            idx = self.object_ids == object_id
-            idx_object_id = all_indexes[idx]
-            keep_idx = torchvision.ops.nms(
-                self.boxes[idx].float(), self.scores[idx].float(), nms_thresh
-            )
-            keep_idxs.cat(idx_object_id[keep_idx])
-        keep_idxs = keep_idxs.data
+        if len(self.object_ids) == 0:
+            keep_idxs = torch.empty((0,), dtype=torch.long, device=self.boxes.device)
+        else:
+            keep_idxs = BatchedData(None)
+            all_indexes = torch.arange(len(self.object_ids), device=self.boxes.device)
+            for object_id in torch.unique(self.object_ids):
+                idx = self.object_ids == object_id
+                idx_object_id = all_indexes[idx]
+                keep_idx = torchvision.ops.nms(
+                    self.boxes[idx].float(), self.scores[idx].float(), nms_thresh
+                )
+                keep_idxs.cat(idx_object_id[keep_idx])
+            keep_idxs = keep_idxs.data
         for key in self.keys:
             setattr(self, key, getattr(self, key)[keep_idxs])
+        return keep_idxs
 
     def apply_nms(self, nms_thresh=0.5):
         keep_idx = torchvision.ops.nms(
@@ -146,7 +150,8 @@ class Detections:
 
     def add_attribute(self, key, value):
         setattr(self, key, value)
-        self.keys.append(key)
+        if key not in self.keys:
+            self.keys.append(key)
 
     def __len__(self):
         return len(self.boxes)
@@ -162,15 +167,27 @@ class Detections:
 
     def to_numpy(self):
         for key in self.keys:
-            setattr(self, key, getattr(self, key).cpu().numpy())
+            val = getattr(self, key)
+            if isinstance(val, torch.Tensor):
+                setattr(self, key, val.detach().cpu().numpy())
 
     def to_torch(self):
         for key in self.keys:
-            a = getattr(self, key)
-            setattr(self, key, torch.from_numpy(getattr(self, key)))
+            val = getattr(self, key)
+            if isinstance(val, np.ndarray):
+                setattr(self, key, torch.from_numpy(val))
 
     def save_to_file(
-        self, scene_id, frame_id, runtime, file_path, dataset_name, return_results=False, save_mask=True, save_score_distribution=False, obj_ids=None
+        self,
+        scene_id,
+        frame_id,
+        runtime,
+        file_path,
+        dataset_name,
+        return_results=False,
+        save_mask=True,
+        save_score_distribution=False,
+        obj_ids=None,
     ):
         """
         scene_id, image_id, category_id, bbox, time
@@ -181,7 +198,9 @@ class Detections:
         """
         boxes = xyxy_to_xywh(self.boxes)
         if obj_ids is not None:
-            category_id = np.asarray(obj_ids)[np.asarray(self.object_ids, dtype=np.int64)]
+            category_id = np.asarray(obj_ids)[
+                np.asarray(self.object_ids, dtype=np.int64)
+            ]
         elif dataset_name == "lmo":
             category_id = lmo_object_ids[self.object_ids]
         else:
@@ -197,26 +216,42 @@ class Detections:
         if save_mask:
             results["segmentation"] = self.masks
         if save_score_distribution:
-            assert hasattr(self, "score_distribution"), "score_distribution is not defined"
+            assert hasattr(
+                self, "score_distribution"
+            ), "score_distribution is not defined"
             results["score_distribution"] = self.score_distribution
         save_npz(file_path, results)
         if return_results:
             return results
 
-    def load_from_file(self, file_path):
-        data = np.load(file_path)
-        boxes = xywh_to_xyxy(np.array(data["bbox"]))
-        output = {
-            "object_ids": data["category_id"] - 1,
-            # attribute name must be `boxes`: Detections.__init__/__len__/filter/
-            # save_to_file all read self.boxes (the file on disk keeps BOP's "bbox")
-            "boxes": boxes,
-            "scores": data["score"],
-        }
-        if "segmentation" in data.keys():
-            output["masks"] = data["segmentation"]
-        if "score_distribution" in data.keys():
-            output["score_distribution"] = data["score_distribution"]
+    def load_from_file(self, file_path, obj_ids=None):
+        with np.load(file_path) as data:
+            boxes = xywh_to_xyxy(np.array(data["bbox"]))
+            category_id = np.array(data["category_id"])
+            if obj_ids is not None:
+                id_to_idx = {int(oid): idx for idx, oid in enumerate(obj_ids)}
+                try:
+                    object_ids = np.array(
+                        [id_to_idx[int(cid)] for cid in category_id],
+                        dtype=np.int64,
+                    )
+                except KeyError as exc:
+                    raise ValueError(
+                        f"category_id {exc.args[0]} not found in obj_ids={list(obj_ids)}"
+                    ) from exc
+            else:
+                object_ids = category_id - 1
+            output = {
+                "object_ids": object_ids,
+                # attribute name must be `boxes`: Detections.__init__/__len__/filter/
+                # save_to_file all read self.boxes (the file on disk keeps BOP's "bbox")
+                "boxes": boxes,
+                "scores": np.array(data["score"]),
+            }
+            if "segmentation" in data.files:
+                output["masks"] = np.array(data["segmentation"])
+            if "score_distribution" in data.files:
+                output["score_distribution"] = np.array(data["score_distribution"])
         logging.info(f"Loaded {file_path}")
         return output
 
@@ -226,34 +261,58 @@ class Detections:
 
     def clone(self):
         """
-        Clone the current object
+        Deep-clone the detection fields listed in `self.keys`, preserving
+        torch or numpy storage state.
         """
-        return Detections(self.__dict__.copy())
+        cloned = type(self).__new__(type(self))
+        cloned.keys = list(self.keys)
+        for key in self.keys:
+            val = getattr(self, key)
+            if isinstance(val, torch.Tensor):
+                setattr(cloned, key, val.clone())
+            elif isinstance(val, np.ndarray):
+                setattr(cloned, key, val.copy())
+            else:
+                setattr(cloned, key, copy.deepcopy(val))
+        return cloned
 
 
 def convert_npz_to_json(idx, list_npz_paths, save_segmentation_results=True):
     npz_path = list_npz_paths[idx]
-    detections = np.load(npz_path)
     results = []
     results_with_score_distribution = []
-    for idx_det in range(len(detections["bbox"])):
-        result = {
-            "scene_id": int(detections["scene_id"]),
-            "image_id": int(detections["image_id"]),
-            "category_id": int(detections["category_id"][idx_det]),
-            "bbox": detections["bbox"][idx_det].tolist(),
-            "score": float(detections["score"][idx_det]),
-            "time": float(detections["time"]),
-        }
-        if save_segmentation_results:
-            if "segmentation" in detections.keys():
+    with np.load(npz_path) as detections:
+        has_seg = save_segmentation_results and "segmentation" in detections.files
+        has_dist = "score_distribution" in detections.files
+        scene_id = int(detections["scene_id"])
+        image_id = int(detections["image_id"])
+        runtime = float(detections["time"])
+        bboxes = detections["bbox"]
+        category_ids = detections["category_id"]
+        scores = detections["score"]
+        segs = detections["segmentation"] if has_seg else None
+        dists = detections["score_distribution"] if has_dist else None
+        for idx_det in range(len(bboxes)):
+            result = {
+                "scene_id": scene_id,
+                "image_id": image_id,
+                "category_id": int(category_ids[idx_det]),
+                "bbox": bboxes[idx_det].tolist(),
+                "score": float(scores[idx_det]),
+                "time": runtime,
+            }
+            if has_seg:
                 result["segmentation"] = mask_to_rle(
-                    force_binary_mask(detections["segmentation"][idx_det])
+                    force_binary_mask(segs[idx_det])
                 )
-        results.append(result)
+            results.append(result)
 
-        if "score_distribution" in detections.keys():
-            result_with_score_distribution = result.copy()
-            result_with_score_distribution["score_distribution"] = detections["score_distribution"][idx_det].tolist()
-            results_with_score_distribution.append(result_with_score_distribution)
+            if has_dist:
+                result_with_score_distribution = result.copy()
+                result_with_score_distribution["score_distribution"] = dists[
+                    idx_det
+                ].tolist()
+                results_with_score_distribution.append(
+                    result_with_score_distribution
+                )
     return results, results_with_score_distribution
