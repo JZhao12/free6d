@@ -37,16 +37,19 @@ and both stages share the same 42 templates.
 ## 📊 Results
 
 Evaluated on the seven BOP'23 core datasets (LM-O, T-LESS, TUD-L, IC-BIN, ITODD, HB, YCB-V), BOP'19
-test targets, single RTX 5070. ITODD and HB have no public test ground truth and are scored by the
-BOP website, the other five locally with `bop_toolkit`.
+test targets, and verified on the official BOP evaluation server
+([`free6d`](https://bop.felk.cvut.cz/method_info/1830/),
+[`free6d(refine)`](https://bop.felk.cvut.cz/method_info/1831/); single RTX 3090). All 21 official
+score files are archived in `docs/bop_website_scores/`.
 
-- **Localisation.** Mean 2D segmentation AP **45.6** over the seven datasets with pyrender templates,
-  against 36.1 (pyrender templates) and 40.4 (BlenderProc templates) for CNOS. With BlenderProc
-  templates Free6D reaches 44.9; see [Localisation results](#localisation-results).
-- **6D pose.** Mean average recall (BOP AR) over the seven datasets: **44.4** with PnP alone and
-  **49.6** with the training-free refinement, against 37.2 for FoundPose and 39.5 for Pos3R
+- **Localisation.** Mean 2D segmentation AP **46.0** over the seven datasets with pyrender templates
+  (local amodal bbox AP **41.3** over the five datasets with public GT), against 36.1 (pyrender
+  templates) and 40.4–41.2 (BlenderProc templates) for CNOS; see
+  [Localisation results](#localisation-results).
+- **6D pose.** Mean average recall (BOP AR) over the seven datasets: **44.6** with PnP alone and
+  **50.0** with the training-free refinement, against 37.2 for FoundPose and 39.5 for Pos3R
   (both training-free, without refinement); see [Pose results](#pose-results).
-- **Speed.** About 1.2 s per image for the localisation, plus about 0.1 s per object for the pose
+- **Speed.** About 1.4 s per image for the localisation, plus about 0.1 s per object for the pose
   (0.3 s with refinement).
 
 ## 🧩 Method
@@ -82,14 +85,15 @@ masked crop (4 rotations) ──DINOv3 patch tokens──▶ mutual nearest neig
 4. **Sharing rule.** The pose stage reuses the localisation templates. It renders its own (the same 42
    viewpoints, camera fitted to the object) only for objects whose templates are cut by the image
    border (objects too large for the fixed 0.4 m distance) or do not agree with a re-rendering of the
-   CAD model (mean mask IoU below 0.9). On the BOP'23 core datasets 103 of the 108 objects share
+   CAD model (mean mask IoU below 0.9). On the BOP'23 core datasets 104 of the 108 objects share
    their templates.
 
 ### Stage 1: localisation
 
 1. **Proposals.** The image is resized to 640 px width and SAM 2.1 generates class-agnostic masks
    (32x32 point grid, `pred_iou_thresh` 0.8, `stability_score_thresh` 0.85, box NMS 0.7); proposals
-   smaller than 5% of the image side or 0.03% of the image area are dropped.
+   with bounding-box area at most 0.25% of the image area (`0.05**2`) or mask area at most 0.03% of
+   the image area are dropped.
 2. **Descriptors.** Each proposal is masked, cropped, padded to a square and resized to 224x224; its
    DINOv3 class token is compared with those of the templates.
 3. **Matching.** Cosine similarity with the 42 templates of every object, aggregated as the mean of the
@@ -147,7 +151,9 @@ configs/
 run_inference.py                   # BOP: SAM2 + DINOv3 on a test split -> BOP-format json
 run_pose.py                        # BOP: 6D pose of the detections (DINOv3 patch matching + PnP) -> BOP'19 csv
 src/
+  dataloader/base_bop.py           # base BOP dataset reader (scene discovery, image dir resolution)
   dataloader/bop.py                # BOP test images (test_targets) and pyrender templates
+  dataloader/bop_pbr.py            # BlenderProc4BOP (train_pbr) template selection
   model/sam2.py                    # SAM2 automatic mask generator (wrapper)
   model/dinov3.py                  # DINOv3 descriptor wrapper
   model/detector.py                # two-stage container, template matching, BOP test_step
@@ -164,6 +170,7 @@ src/
   scripts/inference_custom.py
   scripts/render_template_with_pyrender.py  # BOP: render templates of a whole dataset
   scripts/download_bop_classic.sh  # BOP: download + unzip the BOP'23 core datasets
+  scripts/download_train_pbr.sh    # BOP: download + extract BlenderProc4BOP train_pbr archives
   scripts/run_bop_dataset.sh       # BOP: templates -> inference -> scores for one dataset (smoke|full)
   scripts/eval_bop_coco.sh         # BOP: COCO AP/AR with bop_toolkit, locally
   scripts/summarize_bop_results.py # BOP: localisation results table
@@ -172,7 +179,10 @@ src/
   scripts/summarize_pose_results.py # BOP: 6D pose results table
   scripts/visualize_results.py     # BOP: figures with the masks and the poses of test images
   scripts/ablate_sam2_ycbv.py      # SAM2 proposal-parameter ablation on a YCB-V subset
+  utils/bop_meta.py                # shared BOP dataset metadata (splits, CAD dirs, template sizes, pred filenames)
   utils/                           # bbox / IO / trimesh helpers
+tests/                             # CPU unit and config validation tests
+docs/bop_website_scores/           # BOP website evaluation scores (ITODD, HB)
 media/                             # figures of this README
 media/teabox/                      # example CAD model and RGB image
 datasets/bop23_challenge/          # BOP datasets, templates and results (not tracked)
@@ -234,7 +244,7 @@ local_root_dir: ./datasets/bop23_challenge   # BOP datasets / templates / result
 
 ### bop_toolkit (BOP evaluation only)
 
-`bop_toolkit` pins `numpy<2`, which would downgrade numpy and break `opencv-python` 5 in this
+`bop_toolkit` pins `numpy<2`, which would downgrade numpy and break `opencv-python` 4.x (`numpy>=2`) in this
 environment, so it is installed without its dependencies (only `pypng` is actually missing). The
 BOP evaluation uses a `pycocotools` fork that keeps the `ignore` flag of the ground truth:
 
@@ -290,13 +300,13 @@ Calling the Python entry point exposes more options:
 ```bash
 python -m src.scripts.inference_custom \
   --template_dir ./tmp/teabox --rgb_path ./media/teabox/000000.png \
-  --num_max_dets 3 --confg_threshold 0.3 --stability_score_thresh 0.8
+  --num_max_dets 3 --conf_threshold 0.3 --stability_score_thresh 0.8
 ```
 
 | Option | Default | Meaning |
 |---|---|---|
 | `--num_max_dets` | 1 | Maximum number of detections to keep |
-| `--confg_threshold` | 0.5 | Similarity threshold (historical spelling of the option) |
+| `--conf_threshold` | 0.5 | Similarity threshold (`--confg_threshold` kept as backwards-compatible alias) |
 | `--stability_score_thresh` | 0.85 | SAM2 proposal stability; the shell script passes 0.8, lower it to 0.5 for small objects. The SAM v1 value 0.97 drops most SAM2 proposals |
 
 Rendering parameters live in `src/scripts/render_custom.sh`: `LIGHTING_ITENSITY` (light intensity)
@@ -424,10 +434,10 @@ the [BOP website](https://bop.felk.cvut.cz/) for scoring.
 ### Localisation results
 
 All numbers: BOP'19 test targets, SAM 2.1 Hiera-L proposals (`stability_score_thresh` 0.85), DINOv3
-ViT-L/16 descriptors, 42 templates per object (level 0) either rendered with pyrender or picked from
-the BlenderProc4BOP frames (see [2. Templates](#2-templates)), `bf16-mixed`, single RTX 5070. LM-O,
-T-LESS, TUD-L, IC-BIN and YCB-V are scored locally with `bop_toolkit`; ITODD and HB by the BOP
-website (returned scores in `docs/bop_website_scores/`). The Free6D rows are generated with
+ViT-L/16 descriptors, 42 pyrender templates per object (level 0), `bf16-mixed` (float32 descriptors),
+single RTX 3090. All seven datasets are officially evaluated on the BOP evaluation server
+([`free6d`](https://bop.felk.cvut.cz/method_info/1830/), submissions `46217`–`46223`, archived in
+`docs/bop_website_scores/`). The Free6D row is generated with
 `python -m src.scripts.summarize_bop_results`.
 
 #### 2D segmentation AP (BOP'19 test targets, 42 template views)
@@ -437,26 +447,10 @@ website (returned scores in `docs/bop_website_scores/`). The Free6D rows are gen
 | CNOS (SAM + DINOv2 + Pyrender) | 33.3 | 38.3 | 35.8 | 27.2 | 14.8 | 45.9 | 57.6 | 36.1 |
 | CNOS (SAM + DINOv2 + BlenderProc) | 39.6 | 39.7 | 39.1 | 28.4 | 28.2 | 48.0 | 59.5 | 40.4 |
 | CNOS (FastSAM + DINOv2 + BlenderProc) | 39.7 | 37.4 | 48.0 | 27.0 | 25.4 | 51.1 | 59.9 | 41.2 |
-| Free6D (SAM2 + DINOv3 + Pyrender) | 41.7 | 46.3 | 46.6 | 38.6 | 24.2 | 56.3 | 65.6 | 45.6 |
-| Free6D (SAM2 + DINOv3 + BlenderProc) | 42.9 | 43.3 | 37.9 | 36.3 | 32.6 | 55.8 | 65.5 | 44.9 |
+| Free6D (SAM2 + DINOv3 + Pyrender) | 39.7 | 46.7 | 45.5 | 37.6 | 26.4 | 59.2 | 66.6 | 46.0 |
 
-The first 3 rows are Table 1 of the CNOS paper.
-
-**Pyrender vs BlenderProc templates.** CNOS gains 4.3 AP (36.1 to 40.4) from the realistic
-templates with SAM + DINOv2. With SAM2 + DINOv3 the two template kinds are on par on average
-(44.9 against 45.6): the realistic ones win clearly on ITODD (+8.4, the dataset where CNOS also
-gains the most: its grey industrial parts under industrial lighting are far from the flat grey
-pyrender renderings), slightly on LM-O (+1.2), are even on YCB-V (-0.1) and HB (-0.5), and lose on
-IC-BIN (-2.3) and on the two datasets with untextured objects: T-LESS (-3.0) and TUD-L (-8.7). The
-selected templates were inspected
-(`python -m src.dataloader.bop_pbr <dataset>`, viewing-direction error 0.4 to 3.2 degrees on
-average, 17.6 on LM-O whose PBR scenes only show the objects from above). What differs from the
-pyrender renderings: the BlenderProc4BOP frames light the untextured objects with random coloured
-illumination (T-LESS parts come out green, pink or grey; the white TUD-L ape pink or blue), the
-objects are small (median mask side 88 px on TUD-L, 95 px on LM-O, against 406 px for the pyrender
-renderings) and up to 20% occluded (`visib_fract` > 0.8). On TUD-L the realistic templates of the
-white ape then match almost every white blob: 80% of all detections are labelled as that object
-(a third with pyrender templates).
+The first 3 rows are Table 1 of the CNOS paper; the Free6D row reports the official BOP evaluation
+server scores ([method 1830](https://bop.felk.cvut.cz/method_info/1830/)).
 
 #### YCB-V: effect of the SAM2 stability threshold
 
@@ -551,10 +545,10 @@ python -m src.scripts.visualize_results --items lmo:2:535 tless:7:348 hb:5:990 y
 ### Pose results
 
 All numbers: BOP'19 test targets, Free6D localisation with pyrender templates (see [Localisation results](#localisation-results)), DINOv3 ViT-L/16 patch features, 42 templates per object,
-single RTX 5070. LM-O, T-LESS, TUD-L, IC-BIN and YCB-V are scored locally with `bop_toolkit`
-(`eval_bop19_pose.py`); ITODD and HB have no public test ground truth and are scored by the BOP
-website with the same script (uploaded csv files in
-`datasets/bop23_challenge/results/bop_submission_pose/`, returned scores in `docs/bop_website_scores/`).
+single RTX 3090. All seven datasets are officially evaluated on the BOP evaluation server
+([`free6d`](https://bop.felk.cvut.cz/method_info/1830/), submissions `46203`–`46209`;
+[`free6d(refine)`](https://bop.felk.cvut.cz/method_info/1831/), submissions `46210`–`46216`;
+archived in `docs/bop_website_scores/`).
 The Free6D rows are the AR row of `python -m src.scripts.summarize_pose_results [--tag refine]`, which
 also prints AR_VSD, AR_MSSD, AR_MSPD and the time per image of every dataset.
 
@@ -564,29 +558,32 @@ also prints AR_VSD, AR_MSSD, AR_MSPD and the time per image of every dataset.
 |---|---|---|---|---|---|---|---|---|---|
 | FoundPose, coarse (DINOv2 patches) | yes | 39.6 | 33.8 | 46.7 | 23.9 | 20.4 | 50.8 | 45.2 | 37.2 |
 | Pos3R, coarse (MASt3R, 40 templates) | yes | 32.3 | 31.5 | 47.3 | 33.1 | 25.1 | 53.7 | 53.9 | 39.5 |
-| Free6D, coarse (`free6d`) | yes | 43.5 | 44.3 | 52.2 | 34.2 | 24.1 | 56.4 | 56.4 | 44.4 |
-| Free6D, refined (`free6drefine`) | yes | 48.8 | 48.4 | 59.4 | 38.6 | 28.6 | 64.6 | 58.7 | 49.6 |
+| Free6D, coarse (`free6d`) | yes | 42.2 | 45.3 | 50.3 | 34.1 | 25.1 | 58.8 | 56.2 | 44.6 |
+| Free6D, refined (`free6drefine`) | yes | 47.1 | 49.6 | 58.8 | 38.9 | 29.6 | 66.9 | 59.1 | 50.0 |
 
-The first two rows are Table 1 of the Pos3R paper. Without refinement Free6D is ahead on six of
-the seven datasets; the exception is ITODD (24.1 against 25.1 for Pos3R), the dataset on which the
-localisation misses the most target instances (35%). The comparison is end to end, not of the pose
-stage alone: those methods start from the CNOS detections (segmentation AP 40.4 to 41.2 in the
-segmentation table above), Free6D from its own localisation (45.6). Refiners trained on pose data
-remain ahead of the training-free refinement: Pos3R with the MegaPose refiner reaches 57.3 on the
-seven datasets.
+The first two rows are Table 1 of the Pos3R paper; the Free6D rows report the official BOP
+evaluation server scores ([method 1830](https://bop.felk.cvut.cz/method_info/1830/) and
+[method 1831](https://bop.felk.cvut.cz/method_info/1831/)).
 
-- **Time.** The time per image in the BOP evaluation is the localisation (about 1.2 s) plus the pose
+Without refinement Free6D is ahead on six of the seven datasets and ties Pos3R on ITODD (25.1
+against 25.1), the dataset on which the localisation misses the most target instances (33%). The
+comparison is end to end, not of the pose stage alone: those methods start from the CNOS detections
+(segmentation AP 40.4 to 41.2 in the segmentation table above), Free6D from its own localisation
+(46.0). Refiners trained on pose data remain ahead of the training-free refinement: Pos3R with the
+MegaPose refiner reaches 57.3 on the seven datasets.
+
+- **Time.** The time per image in the BOP evaluation is the localisation (about 1.4 s) plus the pose
   stage, which costs about 0.1 s per object (coarse) and 0.3 s per object (refined): for the coarse
-  poses between 0.09 s per image (TUD-L, one object per image) and 1.23 s (IC-BIN, about 12 objects
+  poses between 0.11 s per image (TUD-L, one object per image) and 1.33 s (IC-BIN, about 12 objects
   per image). GPU memory peaks at about 7 GB with the default 448 px crops.
-- **Onboarding.** No additional templates for 103 of the 108 objects of the test targets: the 42
+- **Onboarding.** No additional templates for 104 of the 108 objects of the test targets: the 42
   localisation templates are reused, their patch features are computed in about one second per object
-  at the start of a run. Five objects get own renderings of the same 42 viewpoints: TUD-L 1 and 3 and
-  T-LESS 7 and 8 (templates cut by the image border) and ITODD 28 (a 24 mm washer whose templates are
+  at the start of a run. Four objects get own renderings of the same 42 viewpoints: TUD-L 1 and 3 and
+  T-LESS 8 (templates cut by the image border) and ITODD 28 (a 24 mm washer whose templates are
   35 px wide: their mask IoU with the re-rendering is 0.88, below the 0.9 threshold).
 - **Missing detections.** A pose is estimated only for detected instances: 100% of the target
-  instances on TUD-L, 97% on YCB-V and IC-BIN, 93% on LM-O, 84% on HB, 79% on T-LESS and 65% on ITODD.
-  The others count as failures in the AR.
+  instances on TUD-L and IC-BIN, 97% on YCB-V, 93% on LM-O, 87% on HB, 83% on T-LESS and 67% on
+  ITODD. The others count as failures in the AR.
 - **Reproducibility.** Two runs give bit-identical csv files. This required a single-sampled
   renderer: the 4x multisampled colour images of pyrender differ by one grey level in a few pixels from
   call to call, enough to change matches and RANSAC inlier sets (`src/pose/render.py::disable_msaa`).

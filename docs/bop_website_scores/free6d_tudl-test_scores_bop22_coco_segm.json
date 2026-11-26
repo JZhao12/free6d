@@ -1,0 +1,16 @@
+{
+  "AP": 0.455,
+  "AP50": 0.728,
+  "AP75": 0.517,
+  "AP_large": 0.641,
+  "AP_medium": 0.447,
+  "AP_small": 0.0,
+  "AR1": 0.498,
+  "AR10": 0.522,
+  "AR100": 0.522,
+  "AR_large": 0.686,
+  "AR_medium": 0.505,
+  "AR_small": 0.0,
+  "average_time_per_image": 1.256,
+  "_source": "BOP website (bop.felk.cvut.cz), 2D segmentation task, sub_info/46219/, method_info/1830/, 2026-11-26"
+}

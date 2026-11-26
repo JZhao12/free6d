@@ -1,0 +1,8 @@
+{
+  "bop19_average_recall": 0.496,
+  "bop19_average_recall_mspd": 0.611,
+  "bop19_average_recall_mssd": 0.447,
+  "bop19_average_recall_vsd": 0.43,
+  "bop19_average_time_per_image": 3.247,
+  "_source": "BOP website (bop.felk.cvut.cz), model-based 6D localization of unseen objects, sub_info/46211/, method_info/1831/, 2026-11-26"
+}
