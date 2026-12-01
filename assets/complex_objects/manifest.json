@@ -1,0 +1,106 @@
+{
+  "unit": "mm",
+  "objects": [
+    {
+      "obj_id": 1,
+      "name": "trapezoidal_pipe",
+      "ply_path": "assets/complex_objects/obj_000001.ply",
+      "stl_path": "assets/complex_objects/trapezoidal_pipe.stl",
+      "unit": "mm",
+      "metallic": false,
+      "diameter_mm": 139.83,
+      "extents_mm": [
+        62.0,
+        44.0,
+        117.36
+      ],
+      "n_vertices": 636,
+      "n_faces": 1260,
+      "is_symmetric": false,
+      "is_continuous_sym": false,
+      "n_sym_transforms": 1
+    },
+    {
+      "obj_id": 2,
+      "name": "flange_3dprint",
+      "ply_path": "assets/complex_objects/obj_000002.ply",
+      "stl_path": "assets/complex_objects/flange_3dprint.stl",
+      "unit": "mm",
+      "metallic": false,
+      "diameter_mm": 126.0,
+      "extents_mm": [
+        84.0,
+        84.0,
+        42.0
+      ],
+      "n_vertices": 640,
+      "n_faces": 1248,
+      "is_symmetric": true,
+      "is_continuous_sym": false,
+      "n_sym_transforms": 6
+    },
+    {
+      "obj_id": 3,
+      "name": "l_bracket_3dprint",
+      "ply_path": "assets/complex_objects/obj_000003.ply",
+      "stl_path": "assets/complex_objects/l_bracket_3dprint.stl",
+      "unit": "mm",
+      "metallic": false,
+      "diameter_mm": 127.57,
+      "extents_mm": [
+        95.0,
+        65.0,
+        55.0
+      ],
+      "n_vertices": 78,
+      "n_faces": 136,
+      "is_symmetric": false,
+      "is_continuous_sym": false,
+      "n_sym_transforms": 1
+    },
+    {
+      "obj_id": 4,
+      "name": "specular_coupling",
+      "ply_path": "assets/complex_objects/obj_000004.ply",
+      "stl_path": "assets/complex_objects/specular_coupling.stl",
+      "unit": "mm",
+      "metallic": true,
+      "diameter_mm": 104.67,
+      "extents_mm": [
+        70.0,
+        70.0,
+        34.0
+      ],
+      "n_vertices": 544,
+      "n_faces": 1072,
+      "is_symmetric": true,
+      "is_continuous_sym": true,
+      "n_sym_transforms": 12
+    },
+    {
+      "obj_id": 5,
+      "name": "small_precision_block",
+      "ply_path": "assets/complex_objects/obj_000005.ply",
+      "stl_path": "assets/complex_objects/small_precision_block.stl",
+      "unit": "mm",
+      "metallic": false,
+      "diameter_mm": 24.13,
+      "extents_mm": [
+        16.0,
+        12.0,
+        13.5
+      ],
+      "n_vertices": 58,
+      "n_faces": 104,
+      "is_symmetric": false,
+      "is_continuous_sym": false,
+      "n_sym_transforms": 1
+    }
+  ],
+  "tolerant_variant": {
+    "base_obj_id": 3,
+    "warp_mm": 2.5,
+    "ply_path": "assets/complex_objects/obj_000003_tolerant.ply",
+    "stl_path": "assets/complex_objects/l_bracket_3dprint_tolerant.stl"
+  }
+}

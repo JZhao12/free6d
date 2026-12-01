@@ -718,6 +718,137 @@ Common errors and their fixes.
 
 </details>
 
+## ⚡ StreamSym-6D Extension (Streaming, Symmetry-Aware & Specular-Robust)
+
+> **Scope note:** All original Free6D code, configurations, official BOP'23 tables (`#1830` / `#1831`), and evaluation scripts above remain intact and reproducible. The **StreamSym-6D** extension lives in `src/next/`, `src/robot/`, and `src/scripts/run_next_bop*`, keeping SAM 2.1 and DINOv3 completely frozen (zero training/fine-tuning).
+
+### Novelty Synthesis & Core Contributions
+
+1. **Direction A — Real-Time Streaming & Batched Inference (`src/next/fast_sam2.py`, `shared_features.py`, `batched_refiner.py`):**
+   - Eliminates CPU–GPU RLE round-trips via BF16 GPU-resident `FastGPUAMG` (`5.56×–6.06×` faster with `16×16` SAM2-L; `9.59×–10.47×` with SAM2-S + whole-image Mask-RoI pooling, cutting DINOv3 descriptor latency from `316.8–582.7 ms` to `28.3–28.5 ms`).
+   - Couples SAM 2's native temporal memory attention (rolling `W_mem = 3` memory bank) with warm-started `2M`-crop batched render-and-match tracking and GIL-free threaded OpenCV EPnP-RANSAC (`4.92×–5.56×` PnP speedup), reaching **`16.04 Hz`** overall (`21.19 Hz` warm, `47.20 ms`/frame) for single-target RGB-D tracking and **`4.83 Hz`** (`7.11 Hz` warm) for 5 concurrent objects on an RTX 3090.
+2. **Direction B — CAD Symmetry Quotient & Decoupled Depth–Silhouette Lock (`src/next/symmetry.py`, `decoupled_refine.py`):**
+   - Automatically discovers discrete/continuous symmetry groups (`G_o`) from arbitrary CAD meshes via PCA + surface Chamfer verification, enforces symmetry-modulo hypothesis diversification (`>= 25 deg`), and applies a physical 3D scale consistency prior + full-frame background-slab gate (`>65%` area).
+   - Replaces coarse 16-px patch-only acceptance with a composite pixel-silhouette + boundary distance-transform + depth objective, solving a 1D ray-scale lock (`alpha*`): **Pure-RGB** uses an occlusion-guarded affine Z-lock (`1.502×` speedup over `free6drefine` on 5-GT BOP'23), while **RGB-D** uses a MAD-trimmed median surface residual Z-lock that cuts YCB-V symmetric depth-dominated failures from **`59.18% -> 0.0%`** and lifts `obj 16` (`036_wood_block`) `AR_MSSD` from **`4.81% -> 86.67%`**.
+3. **Direction C — Selective Metallic Specular & Grayscale Gate (`src/next/specular_render.py`, `specular_matching.py`):**
+   - Builds a 3-rig Cook-Torrance multi-directional lighting bank (`10.89 s` onboarding) with glare-masked patch weighting and selective gating (leaving textured objects undisturbed), raising metallic YCB-V scissors (`obj 17`) `AR_MSSD` from `16.90% -> 23.45%` (`+6.55 pp`, `+38.8%` relative) and removing **`100%` (`443 -> 0`)** of background-slab false positives across full HB + ITODD (`1,021` images).
+4. **Direction D — Training-Free Uncertainty, Active NBV & Canonical `SE(3)` Fusion (`src/next/uncertainty.py`, `multiview_fusion.py`, `nbv_planner.py`):**
+   - Calibrates single-view failure uncertainty (`AUROC = 0.8316` on T-LESS, `0.7232` on YCB-V) and triggers Eye-in-Hand NBV motion when `U >= 0.42`, solving canonical symmetry-consistent `SE(3)` Levenberg–Marquardt fusion over `K` views (`T-LESS` pure-RGB NBV `AR_MSSD`: `60.17% -> 77.66% -> 84.40%`, median translation `11.29 -> 1.70 mm`).
+5. **Hardware-Agnostic Closed-Loop Grasp Platform & Custom 6D (`src/robot/*`, `src/next/custom_6d.py`, `gl_context.py`):**
+   - Synthesizes antipodal grasps expanded over `G_o` for minimum-motion wrist selection (`85.6° -> 25.9°` on a 3D-printed `C_6` flange) with `SE(3)` smoothing and live `>5 mm` trajectory replanning in physics-aware pyrender tabletop simulation (`0% -> 50%` dynamic push catch rate, `100%` specular sweep detection at `3.3° / 0.45 mm`).
+
+### Architecture & New Module Layout
+
+<p align="center">
+  <img src="media/streamsym6d/fig_architecture.png" width="100%" alt="StreamSym-6D 3-lane architecture">
+</p>
+
+- `src/next/`: `fast_sam2.py`, `shared_features.py`, `batched_refiner.py`, `symmetry.py`, `decoupled_refine.py`, `specular_render.py`, `specular_matching.py`, `uncertainty.py`, `multiview_fusion.py`, `nbv_planner.py`, `custom_6d.py`, `gl_context.py`
+- `src/robot/`: `transforms.py`, `interfaces.py`, `grasp_planner.py`, `closed_loop.py`, `hud_video.py`
+- `src/scripts/`: `run_next_bop.py`, `run_next_bop_dataset.sh`, `aggregate_m2_*.py`, `build_master_bop23_results.py`, `bench_direction_{ab,c,d}.py`, `run_closed_loop_sim.py`, `render_ycbv_test_all_demo.py`, `generate_paper_figures.py`
+- Full consolidated BOP'23 tables & experiment report: [docs/master_bop23_results.md](docs/master_bop23_results.md) (synced from `outputs/next_bop23/master_bop23_results.{json,md}`, `0.000e+00` diff vs BOP website JSONs and local disk results) and [docs/EXPERIMENTS_M1_M3_REPORT.md](docs/EXPERIMENTS_M1_M3_REPORT.md).
+
+### BOP'23 Dual-Track Evaluation & Literature Comparison
+
+> **Important metric boundary:** Among the seven BOP'23 core datasets, **5 datasets (`LM-O`, `T-LESS`, `TUD-L`, `IC-BIN`, `YCB-V`, 2,850 images)** have public test pose ground truth (**5-ds GT Mean**), whereas **`HB` and `ITODD` (1,021 images)** have no public test ground truth (`N/A` locally; **7-ds BOP Mean** is reported only for literature methods evaluated on the official BOP server). Single-view results and Dir-D multi-view (`is_multiview=True`) results are reported separately.
+
+<p align="center">
+  <img src="media/streamsym6d/fig_bop23_dual_track.png" width="100%" alt="BOP'23 Dual-Track 5-GT Comparison">
+</p>
+
+#### Pure-RGB Track — Single-View 6D Pose Estimation (BOP19 AR, %)
+
+| Method | Training-free? | LM-O | T-LESS | TUD-L | IC-BIN | YCB-V | **5-ds GT Mean** | ITODD | HB | **7-ds BOP Mean** | Time (s/img) | Source |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| ZS6D (ICRA'24) | Yes | 21.0 | 29.8 | -- | -- | 32.4 | -- | -- | -- | -- | -- | arXiv:2309.11986 |
+| MegaPose (coarse, CNOS) | No | 22.9 | 17.7 | 25.8 | 15.2 | 28.1 | 21.9 | 10.8 | 25.1 | 20.8 | -- | Pos3R'25 T1 |
+| GenFlow (coarse, CNOS) | No | 25.0 | 21.5 | 30.0 | 16.8 | 27.7 | 24.2 | 15.4 | 28.3 | 23.5 | -- | Pos3R'25 T1 |
+| GigaPose (coarse, CNOS) | No | 29.9 | 27.3 | 30.2 | 23.1 | 29.0 | 27.9 | 18.8 | 34.8 | 27.6 | 0.384 (pose) | CVPR'24 T1 |
+| FoundPose (coarse, CNOS) | Yes | 39.6 | 33.8 | 46.7 | 23.9 | 45.2 | 37.8 | 20.4 | 50.8 | 37.2 | 1.70 | Pos3R'25 T1 |
+| FoundPose + FM (1-hyp) | Yes | 39.5 | 39.6 | 56.7 | 28.3 | 49.7 | 42.8 | 26.2 | 58.5 | 42.6 | -- | FoundPose arXiv T1 |
+| Pos3R (CVPR'25, 40 tpl) | Yes | 32.3 | 31.5 | 47.3 | 33.1 | 53.9 | 39.6 | 25.1 | 53.7 | 39.5 | 1.40 | CVPR'25 T1 |
+| **Free6D (coarse, #1830)** | Yes | 42.2 | 45.3 | 50.3 | 34.1 | 56.2 | 45.6 | 25.1 | 58.8 | 44.6 | 2.03 (5-ds) / 1.93 (7-ds) | BOP #1830 |
+| **Free6D (refined, #1831)** | Yes | 47.1 | 49.6 | 58.8 | 38.9 | 59.1 | **50.7** | 29.6 | 66.9 | **50.0** | 3.42 (5-ds) / 3.18 (7-ds) | BOP #1831 |
+| **StreamSym-6D (Pure-RGB)** | Yes | **48.3** | 49.0 | 56.9 | 38.1 | **59.1** | **50.3** | N/A (no public GT) | N/A (no public GT) | N/A (no public GT) | **2.28** (5-ds) / **2.16** (7-ds) | Local M2.2 (`1.502×` speedup) |
+| MegaPose (5-hyp) | No | 56.0 | 50.7 | 68.4 | 41.4 | 62.1 | 55.7 | 33.8 | 70.4 | 54.7 | 47.4 | Pos3R'25 T1 |
+| GenFlow (CVPR'24) | No | 56.3 | 52.3 | 68.4 | 45.3 | 63.3 | 57.1 | 39.5 | 73.9 | 57.0 | 20.9 | Pos3R'25 T1 |
+| GigaPose + GenFlow (5-hyp) | No | 63.1 | 58.2 | 66.4 | 49.8 | 65.2 | 60.5 | 45.3 | 75.6 | 60.5 | 10.64 | GigaPose CVPR'24 T1 |
+
+- **2D Localisation (Pure-RGB Stage-1, 5-ds GT Mean):** StreamSym-6D achieves **`47.25%`** COCO Segm AP (`0.90 s`/img) vs. Free6D `47.22%` (`1.41 s`/img), FoundPose/CNOS `38.4%` (Pyrender) / `42.4%` (FastSAM+BlenderProc), and SAM-6D ISM `42.3%`–`44.9%`.
+- **Dir-D Multi-View Pure-RGB (`is_multiview=True`, YCB-V & T-LESS only, using BOP `scene_camera.json` extrinsics):** Fusing multi-view hypotheses raises 2-ds Mean AR from `54.02% -> 57.07%` (**`+3.04 pp`**, `YCB-V 59.06% -> 61.92%`, `T-LESS 48.99% -> 52.21%`) at `2.29 s`/img (`20.29%` MV-fused rate).
+
+#### RGB-D Track — Single-View 6D Pose Estimation (BOP19 AR, %)
+
+| Method | Training-free? | LM-O | T-LESS | TUD-L | IC-BIN | YCB-V | **5-ds GT Mean** | ITODD | HB | **7-ds BOP Mean** | Time (s/img) | Source |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| MegaPose-RGBD (BOP'23 #3) | No | 62.6 | 48.7 | 85.1 | 46.7 | 76.4 | 63.9 | 46.8 | 73.0 | 62.8 | ~34 | SAM-6D T2 / BOP'23 |
+| SAM-6D (FastSAM, CVPR'24) | No | 66.7 | 48.5 | 82.9 | 51.0 | 83.4 | 66.5 | 57.2 | 73.6 | 66.2 | 1.43 (3090) | CVPR'24 T2/T6 |
+| GenFlow-MultiHypo16 (BOP'23 #1) | No | 63.5 | 52.1 | 86.2 | 53.4 | 83.3 | 67.7 | 55.4 | 77.9 | 67.4 | 34.58 | BOP'23 T3 |
+| SAM-6D (SAM, CVPR'24) | No | 69.9 | 51.5 | 90.4 | 58.8 | 84.5 | 71.0 | 60.2 | 77.6 | 70.4 | 4.37 (3090) | CVPR'24 T2/T6 |
+| FoundationPose (CVPR'24) | No | 73.3 | 61.7 | 90.6 | 52.8 | 88.2 | 73.3 | 60.9 | 80.9 | 72.6 | ~1.3/obj (+det) | CVPR'24 |
+| FreeZe (ECCV'24, no refine) | Yes | 67.6 | 50.0 | 88.1 | 48.7 | 77.4 | 66.4 | 52.0 | 76.1 | 65.7 | -- | ECCV'24 T1 |
+| FreeZe (ECCV'24, +SAR/ICP, CNOS) | Yes | 69.0 | 52.0 | 93.6 | 49.9 | 85.3 | 70.0 | 56.1 | 79.0 | 69.3 | 2.72 | ECCV'24 T1 |
+| FreeZeV2 (arXiv'25, CNOS) | Yes | 63.8 | 68.2 | 94.6 | 58.7 | 78.8 | 72.8 | 51.5 | 82.2 | 71.1 | 1.50 | arXiv:2506.09784 T2 |
+| ZeroPose (TCSVT'25 / BOP'23) | Mixed/TF | -- | -- | -- | -- | -- | -- | -- | -- | 53.8 | 3.82 (det) | BOP'23 T3/T6 |
+| **StreamSym-6D (RGB-D)** | Yes | 57.8 | **59.9** | 70.5 | 48.2 | **79.4** | **63.2** | N/A (no public GT) | N/A (no public GT) | N/A (no public GT) | **2.52** (5-ds) / **2.40** (7-ds) | Local M2.2 (`+12.91 pp` vs Pure-RGB) |
+
+- **RGB-D vs. Pure-RGB Gain:** On the 5-GT datasets, StreamSym-6D (RGB-D) gains **`+12.91 pp`** AR (`+18.06 pp` VSD, `+18.86 pp` MSSD) over Pure-RGB and **`+12.47 pp`** AR over `free6drefine` (`1.354×` faster). On YCB-V & T-LESS with Dir-D Multi-View (`dirdmvrgbd`, `is_multiview=True`), 2-ds Mean AR reaches `70.07%` (`T-LESS 59.93% -> 62.91%`, `YCB-V 79.44% -> 77.23%`, 2-ds Mean `70.07%`).
+
+### Full-Dataset Ablation (`T-LESS` & `YCB-V`), `HB`/`ITODD` Diagnostics & Closed-Loop Simulation
+
+<p align="center">
+  <img src="media/streamsym6d/fig_ablation_diagnostics.png" width="100%" alt="Ablation and Diagnostics">
+</p>
+
+- **Full `T-LESS` + `YCB-V` Ablation Chain (`1,900` images):**
+  `free6d` (`50.75%` AR, `0.519 FPS`) → `free6drefine` (`54.35%`, `0.334 FPS`) → `dirabatched` (`54.29%`, `0.452 FPS`, `1.354×` faster) → `dirabrgb` (`54.29%`, `0.447 FPS`) → `streamsymrgb` (`54.02%`, `0.498 FPS`, `1.491×` faster) → **`streamsymrgbd` (`69.68%` AR, `67.78%` VSD, `72.18%` MSSD, `0.445 FPS`)**.
+- **HB & ITODD Full Inference Diagnostics (`1,021` images, no public GT):**
+  Stage-1 time drops from `1.283 s -> 0.861–0.893 s`/img (`0.395 -> 0.478–0.530 FPS`), while full-frame background-slab false positives (`>65%` area) drop from **`443 -> 0`** (`HB: 23 -> 0`, `ITODD: 420 -> 0`) with `0` fallbacks and `75.62%` Stage-1 Recall@0.5 (`69.93%` on high-glare ITODD targets).
+- **Closed-Loop Tabletop Simulation (`outputs/next_m1_m4/closed_loop_sim_results.json`):**
+  Dynamic push (`±42 mm` trapezoidal pipe): open-loop `0%` (`45.61 mm`) vs. closed-loop `50%` (`10.21 mm`, `4.5` replans, `198.9 ms`); `C_6` flange symmetry orbit: wrist rotation `85.6° -> 25.9°` (`-59.7°`); specular coupling sweep (10 light angles): `100%` detected at `3.3° / 0.45 mm`; `+2.5 mm` warped L-bracket: grasp success at `1.33 mm / 0.41 mm Z / 5.0°`.
+
+### Qualitative Demo Videos & Figures
+
+<p align="center">
+  <img src="media/streamsym6d/fig_qualitative_demo.png" width="100%" alt="Qualitative Continuous-Sequence Comparison">
+</p>
+
+- **Demo 1 (Qualitative Continuous-Sequence Comparison on YCB-V `test_all`):**
+  `outputs/next_m1_m4/videos/demo_1_ycbv_test_all_streamsym_vs_baseline.mp4` (`512` frames, `1280×616`, `25 fps`, H.264 `24.1 MiB`, generated locally under git-ignored `outputs/`).
+  *Note: The external `ycbv/test_all` sequence is used strictly for qualitative continuous-frame visualization and is excluded from all quantitative tables.*
+- **Demo 2 (Complex Industrial Parts Closed-Loop Simulation):**
+  `outputs/next_m1_m4/videos/demo_2_complex_objects_closed_loop.mp4` (dynamic push, `C_6` symmetry flange orbit, specular LED sweep, `+2.5 mm` warped L-bracket, generated locally under git-ignored `outputs/`).
+- **Tracked Figures (`media/streamsym6d/`):**
+  `fig_architecture.png`, `fig_bop23_dual_track.png`, `fig_ablation_diagnostics.png`, `fig_qualitative_demo.png`.
+
+### Reproduction Commands
+
+```bash
+# 1. Pure-CPU unit tests & shell syntax check
+python -m unittest discover -s tests -v
+bash -n src/scripts/*.sh
+
+# 2. Run StreamSym-6D Pure-RGB or RGB-D on any BOP'23 dataset (GPU serialized via flock)
+TRACK=rgb  MODE=dirabcrgb  METHOD=streamsymrgb  bash src/scripts/run_next_bop_dataset.sh ycbv
+TRACK=rgbd MODE=dirabcrgbd METHOD=streamsymrgbd bash src/scripts/run_next_bop_dataset.sh ycbv
+
+# 3. Verify consolidated BOP'23 master truth parity (0.000e+00 max abs diff)
+python -m src.scripts.build_master_bop23_results --check-only
+
+# 4. Run M1 micro-benchmarks & closed-loop simulation
+python -m src.scripts.bench_direction_ab --out outputs/next_m1_m4/bench_direction_ab.json
+python -m src.scripts.bench_direction_c  --out outputs/next_m1_m4/bench_direction_c.json
+python -m src.scripts.bench_direction_d  --out outputs/next_m1_m4/bench_direction_d.json
+python -m src.scripts.run_closed_loop_sim --out_dir outputs/next_m1_m4
+
+# 5. Re-render qualitative YCB-V test_all comparison video (requires GPU + EGL)
+unset DISPLAY && PYOPENGL_PLATFORM=egl flock /tmp/free6d_gpu.lock \
+  python -m src.scripts.render_ycbv_test_all_demo
+
+# 6. Regenerate StreamSym-6D figures
+python -m src.scripts.generate_paper_figures --out-dir media/streamsym6d
+```
+
 ## 🙏 Acknowledgements
 
 The code is adapted from [CNOS](https://github.com/nv-nguyen/cnos), [SAM 2](https://github.com/facebookresearch/sam2), [DINOv3](https://github.com/facebookresearch/dinov3).
